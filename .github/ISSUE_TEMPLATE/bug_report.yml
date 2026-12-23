@@ -1,0 +1,43 @@
+name: Bug 反馈 / Bug Report
+description: 反馈插件异常、界面错位、挂载失败或兼容性问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先在插件目录终端运行一次环境自检并粘贴输出：
+        `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Diagnose`
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / What happened?
+      description: 简述遇到的问题和预期表现
+      placeholder: 例如：切换亮色主题后某弹窗遮挡 / 启动后托盘一直显示等待调试端口……
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1. 打开 Codex (Pulse 插件版)
+        2. 执行……
+        3. 观察到……
+    validations:
+      required: true
+  - type: textarea
+    id: diagnose
+    attributes:
+      label: 环境自检输出 / Diagnose output
+      description: 运行 `.\install.ps1 -Diagnose` 的结果（不含聊天记录或账号凭证），以及 Windows / Codex 桌面端版本
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 截图或补充信息 / Screenshots or extra context
+      description: 可直接拖拽截图到此处
+    validations:
+      required: false

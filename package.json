@@ -1,0 +1,41 @@
+{
+  "name": "codex-pulse",
+  "version": "1.0.0",
+  "displayVersion": "V1.0.0",
+  "releaseId": "codex-pulse-v1.0.0-signed",
+  "description": "Codex Pulse V1.0.0 · 在 Windows 版 Codex 中跟进任务、查看额度、整理对话和定制工作区",
+  "license": "GPL-3.0-only",
+  "author": "ALL BUYBUY",
+  "homepage": "https://github.com/3ALLBUY14/Codex-Pulse#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/3ALLBUY14/Codex-Pulse.git"
+  },
+  "bugs": {
+    "url": "https://github.com/3ALLBUY14/Codex-Pulse/issues"
+  },
+  "keywords": [
+    "codex",
+    "openai-codex",
+    "codex-desktop",
+    "windows",
+    "cdp",
+    "theme",
+    "webgl2",
+    "telemetry",
+    "pixel-pet"
+  ],
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node build.cjs",
+    "start": "node host/pulse-daemon.cjs --codex",
+    "start:codex": "node host/pulse-daemon.cjs --codex",
+    "tray": "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File host/pulse-tray.ps1",
+    "autostart:on": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -InstallAutoStart -CreateDesktopShortcut",
+    "autostart:off": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -UninstallAutoStart",
+    "dump:codex": "node host/pulse-daemon.cjs --dump-once --with-quota",
+    "package": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1",
+    "test": "node build.cjs && node tests/update.cjs && node tests/codex_data.cjs && node tests/host_cdp_batch2.cjs && node tests/window_visibility.cjs && node tests/codex_data_batch3.cjs && node tests/quota_cache_batch4.cjs && node tests/reconcile_batch5.cjs && node tests/batch6_host_git_export.cjs && python -B tests/plugin_v1_browser.py"
+  }
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pulse 需求追问"
+  short_description: "在开工前逐项澄清关键决策，支持快速确认、深度追问和方案评审"
+  default_prompt: "请用 $pulse-grill 逐项澄清这个任务，确认方案再开始。"

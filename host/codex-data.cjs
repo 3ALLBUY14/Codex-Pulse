@@ -1,0 +1,4441 @@
+'use strict';
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const net = require('node:net');
+const { randomUUID } = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const { execFile, spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
+const { promisify } = require('node:util');
+const { StringDecoder } = require('node:string_decoder');
+const zlib = require('node:zlib');
+const gzipAsync = promisify(zlib.gzip);
+
+const UUID_RE = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
+const TOKEN_FIELDS = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'];
+const SESSION_CACHE_VERSION = 2;
+
+function defaultSessionCachePath() {
+  const base = process.env.LOCALAPPDATA || process.env.XDG_CACHE_HOME || os.tmpdir();
+  return path.join(base, 'CodexPulse', 'session-cache.json.gz');
+}
+
+function codexHome() {
+  return path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+}
+
+function localDay(ts) {
+  const d = new Date(ts);
+  if (!Number.isFinite(d.getTime())) return null;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function emptyUsage() {
+  return { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 0 };
+}
+
+function parseUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const u = emptyUsage();
+  for (const key of TOKEN_FIELDS) {
+    const v = raw[key] ?? 0;
+    if (!Number.isSafeInteger(v) || v < 0) return null;
+    u[key] = v;
+  }
+  if (u.cached_input_tokens > u.input_tokens || u.reasoning_output_tokens > u.output_tokens) return null;
+  u.total_tokens = u.input_tokens + u.output_tokens;
+  return Number.isSafeInteger(u.total_tokens) ? u : null;
+}
+
+function addUsage(dst, src) {
+  dst.input_tokens += src.input_tokens;
+  dst.cached_input_tokens += src.cached_input_tokens;
+  dst.output_tokens += src.output_tokens;
+  dst.reasoning_output_tokens += src.reasoning_output_tokens;
+  dst.total_tokens += src.total_tokens;
+}
+
+function modelPricing(model) {
+  const m = String(model || '').toLowerCase();
+  if (/pro|ultra/.test(m) && !/mini|nano|lite/.test(m)) return { inUsd: 15.0, cachedUsd: 1.5, outUsd: 60.0 };
+  if (/nano|spark/.test(m)) return { inUsd: 0.2, cachedUsd: 0.05, outUsd: 0.8 };
+  if (/mini|o4-mini|o3-mini/.test(m)) return { inUsd: 1.1, cachedUsd: 0.275, outUsd: 4.4 };
+  if (/claude-.*opus/.test(m)) return { inUsd: 15.0, cachedUsd: 1.5, outUsd: 75.0 };
+  if (/claude/.test(m)) return { inUsd: 3.0, cachedUsd: 0.3, outUsd: 15.0 };
+  if (/gpt-6|gpt-5\.[4-9]|o3\b/.test(m)) return { inUsd: 2.5, cachedUsd: 0.25, outUsd: 15.0 };
+  if (/codex|gpt-5/.test(m)) return { inUsd: 1.75, cachedUsd: 0.175, outUsd: 10.0 };
+  return { inUsd: 2.5, cachedUsd: 0.25, outUsd: 10.0 };
+}
+
+function estimateUsageCost(usage, model) {
+  if (!usage) return { costUsd: 0, cacheSavedUsd: 0 };
+  const p = modelPricing(model);
+  const uncached = Math.max(0, (usage.input_tokens || 0) - (usage.cached_input_tokens || 0));
+  const cached = Math.max(0, usage.cached_input_tokens || 0);
+  const out = Math.max(0, usage.output_tokens || 0);
+  const costUsd = (uncached * p.inUsd + cached * p.cachedUsd + out * p.outUsd) / 1e6;
+  const cacheSavedUsd = (cached * Math.max(0, p.inUsd - p.cachedUsd)) / 1e6;
+  return {
+    costUsd: Math.round(costUsd * 10000) / 10000,
+    cacheSavedUsd: Math.round(cacheSavedUsd * 10000) / 10000
+  };
+}
+
+function percentileFromSorted(sorted, q) {
+  if (!sorted || !sorted.length) return null;
+  const pos = Math.max(0, Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * q)));
+  return Math.round(sorted[pos]);
+}
+
+function percentile(arr, q) {
+  if (!arr || !arr.length) return null;
+  const sorted = arr.slice().sort((a, b) => a - b);
+  return percentileFromSorted(sorted, q);
+}
+
+function isValidUsageObj(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  return Number.isFinite(v.total_tokens) && v.total_tokens >= 0
+    && Number.isFinite(v.input_tokens) && v.input_tokens >= 0
+    && Number.isFinite(v.cached_input_tokens) && v.cached_input_tokens >= 0
+    && Number.isFinite(v.output_tokens) && v.output_tokens >= 0;
+}
+
+function safeEntriesMap(rawEntries, valueValidator = null, keyValidator = null) {
+  if (rawEntries == null) return new Map();
+  if (!Array.isArray(rawEntries)) return null;
+  const m = new Map();
+  for (const item of rawEntries) {
+    if (!Array.isArray(item) || item.length !== 2) return null;
+    const [k, v] = item;
+    if (keyValidator) {
+      if (!keyValidator(k)) return null;
+    } else if (typeof k !== 'string') {
+      return null;
+    }
+    if (valueValidator && !valueValidator(v)) return null;
+    m.set(k, v);
+  }
+  return m;
+}
+
+function speedStatus(tps) {
+  if (!Number.isFinite(tps) || tps <= 0) return 'normal';
+  if (tps >= 60) return 'fast';
+  if (tps >= 25) return 'normal';
+  if (tps >= 10) return 'slow';
+  return 'stalled';
+}
+
+function contextStatus(pct, capacity) {
+  if (!Number.isFinite(pct) || !Number.isFinite(capacity) || capacity <= 0) return 'normal';
+  const large = capacity >= 1000000;
+  const warn = large ? 40 : 70;
+  const crit = large ? 60 : 85;
+  return pct >= crit ? 'critical' : pct >= warn ? 'warning' : 'normal';
+}
+
+function formatLocalClock(ts, nowMs = Date.now()) {
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const dt = new Date(ts);
+  const now = new Date(nowMs);
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  const dayStart = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((dayStart(dt) - dayStart(now)) / 86400000);
+  if (diffDays === 0) return `今日 ${hh}:${mm}`;
+  if (diffDays === 1) return `明日 ${hh}:${mm}`;
+  const wd = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][dt.getDay()];
+  return `${wd} ${hh}:${mm}`;
+}
+
+function formatCountdownShort(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '即将重置';
+  const totalMin = Math.max(1, Math.round(ms / 60000));
+  if (totalMin < 60) return `${totalMin}m`;
+  const hrs = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hrs < 24) return mins > 0 ? `${hrs}h ${String(mins).padStart(2, '0')}m` : `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  const remH = hrs % 24;
+  return remH > 0 ? `${days}天 ${remH}h` : `${days}天`;
+}
+
+function normalizeEpochMs(raw) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'string' && !/^\s*\d+(\.\d+)?\s*$/.test(raw)) {
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n < 100000000000 ? Math.round(n * 1000) : Math.round(n);
+}
+
+function describeQuotaWindow(minutes) {
+  const eff = (Number.isSafeInteger(minutes) && minutes > 0) ? minutes : 10080;
+  if (eff <= 360) {
+    const hrs = Math.max(1, Math.round(eff / 60));
+    return { kind: '5h', shortTag: `${hrs}h`, label: `${hrs} 小时额度`, fullLabel: `${hrs} 小时滚动窗口`, isShort: true };
+  }
+  if (eff <= 1440) {
+    return { kind: 'daily', shortTag: '日', label: '日额度', fullLabel: '24 小时日限额', isShort: false };
+  }
+  if (eff <= 11520) {
+    return { kind: 'weekly', shortTag: '周', label: '周额度', fullLabel: '7 天周限额池', isShort: false };
+  }
+  const days = Math.max(14, Math.round(eff / 1440));
+  return { kind: 'monthly', shortTag: '月', label: `${days}天额度`, fullLabel: `${days} 天周期限额池`, isShort: false };
+}
+
+function normalizeQuotaWindows(samples, plan, recordedAt, source = 'session', extras = null, nowMs = Date.now()) {
+  if (!Number.isFinite(recordedAt)) return null;
+  const windows = [];
+  const rawSamples = [];
+  for (const w of samples || []) {
+    if (!w) continue;
+    const used = Number(w.percent ?? w.usedPercent ?? w.used_percent);
+    if (!Number.isFinite(used) || used < 0 || used > 100) continue;
+    const rawMin = w.minutes ?? w.windowDurationMins ?? w.window_minutes;
+    const minutes = (Number.isSafeInteger(rawMin) && rawMin > 0) ? rawMin : null;
+    const rawReset = w.reset ?? w.resetsAt ?? w.resets_at;
+    const resetsAt = normalizeEpochMs(rawReset);
+    rawSamples.push({ percent: used, minutes, reset: resetsAt });
+    const meta = describeQuotaWindow(minutes);
+    const expired = Boolean(resetsAt && resetsAt <= nowMs);
+    if (source === 'session' && expired) continue;
+    let pacePercent = null;
+    let paceDelta = null;
+    let dailyAllowance = null;
+    let etaText = null;
+    let burnPerDay = null;
+    let depleteAt = null;
+    let depleteLabel = null;
+    let gapHours = 0;
+    let resetPrediction = null;
+    const remPct = Math.max(0, Math.round((100 - used) * 10) / 10);
+    const effMinutes = minutes || 10080;
+    const isShort = meta.isShort;
+    if (resetsAt && !expired) {
+      const windowMs = effMinutes * 60 * 1000;
+      const remainingMs = Math.max(0, Math.min(windowMs, resetsAt - nowMs));
+      const elapsedMs = Math.max(60000, windowMs - remainingMs);
+      const unitMs = isShort ? 3600000 : 86400000;
+      const unitLabel = isShort ? '%/h' : '%/天';
+      const elapsedUnits = Math.max(1, elapsedMs / unitMs);
+      const realRemUnits = remainingMs / unitMs;
+      const safeRemUnits = Math.max(0.1, realRemUnits);
+      const samplingWindowMs = effMinutes <= 360 ? 30 * 60 * 1000 : (effMinutes <= 1440 ? 3 * 3600 * 1000 : (effMinutes <= 11520 ? 12 * 3600 * 1000 : 24 * 3600 * 1000));
+      const samplingUsedLimit = effMinutes <= 360 ? 15 : (effMinutes <= 1440 ? 12 : 10);
+      const isSampling = elapsedMs < samplingWindowMs && used < samplingUsedLimit;
+      pacePercent = Math.round((remainingMs / windowMs) * 1000) / 10;
+      paceDelta = Math.round((remPct - pacePercent) * 10) / 10;
+      const safeRate = Math.round((remPct / safeRemUnits) * 10) / 10;
+      const burnRate = used <= 0.5 ? 0 : Math.round((used / elapsedUnits) * 10) / 10;
+      const resetClock = formatLocalClock(resetsAt, nowMs);
+      const countdown = formatCountdownShort(remainingMs);
+      let status = 'abundant';
+      let projectedRemainAtReset = remPct;
+      let depleteClock = null;
+      let gapMinutes = 0;
+      let headline = '';
+      let advice = '';
+
+      if (isSampling) {
+        status = 'sampling';
+        projectedRemainAtReset = remPct;
+        headline = '新周期采样中 · 余量充裕';
+        advice = `安全上限 ${safeRate}${unitLabel}`;
+      } else if (burnRate <= 0.1) {
+        status = 'abundant';
+        projectedRemainAtReset = remPct;
+        headline = `重置时预计余 ${Math.round(remPct)}%`;
+        advice = `余量极充裕 · 安全上限 ${safeRate}${unitLabel}`;
+      } else {
+        const projectedUseLeft = burnRate * realRemUnits;
+        const applySustainable = () => {
+          projectedRemainAtReset = Math.max(0, Math.round((remPct - projectedUseLeft) * 10) / 10);
+          status = projectedRemainAtReset >= 25 ? 'abundant' : (projectedRemainAtReset >= 8 ? 'steady' : 'tight');
+          headline = `重置时预计余 ${Math.round(projectedRemainAtReset)}%`;
+          advice = projectedRemainAtReset >= 25
+            ? `可放心提速 · 安全上限 ${safeRate}${unitLabel}`
+            : `保持当前节奏 · 安全上限 ${safeRate}${unitLabel}`;
+        };
+        if (projectedUseLeft <= remPct) {
+          applySustainable();
+        } else {
+          const unitsLeft = remPct / burnRate;
+          const depAt = nowMs + Math.round(unitsLeft * unitMs);
+          if (depAt < resetsAt && (resetsAt - depAt) >= 60000) {
+            depleteAt = depAt;
+            gapMinutes = Math.max(1, Math.round((resetsAt - depAt) / 60000));
+            gapHours = Math.max(1, Math.round(gapMinutes / 60));
+            depleteClock = formatLocalClock(depAt, nowMs);
+            const gapTxt = gapMinutes < 90 ? `${gapMinutes}m` : `${gapHours}h`;
+            status = 'depleting';
+            projectedRemainAtReset = 0;
+            headline = `预计 ${depleteClock} 见底（早于重置 ${gapTxt}）`;
+            advice = `降速至 ≤${safeRate}${unitLabel} 可稳撑至重置`;
+          } else {
+            applySustainable();
+          }
+        }
+      }
+
+      resetPrediction = {
+        windowKind: meta.kind,
+        shortTag: meta.shortTag,
+        resetAt: resetsAt,
+        resetClock,
+        countdown,
+        unitLabel,
+        burnRate,
+        safeRate,
+        sampling: isSampling,
+        status,
+        projectedRemainAtReset,
+        depleteAt,
+        depleteClock,
+        gapMinutes,
+        headline,
+        advice
+      };
+
+      if (!isShort) {
+        dailyAllowance = safeRate;
+        burnPerDay = burnRate;
+        if (status === 'sampling') {
+          etaText = '新周期采样中 · 余量充裕';
+          depleteLabel = '新周期采样中 · 余量充裕';
+        } else if (status === 'depleting') {
+          const daysLeft = burnRate > 0.1 ? remPct / burnRate : 99;
+          etaText = `按当前流速约剩 ${daysLeft.toFixed(1)} 天`;
+          depleteLabel = headline;
+        } else if (used <= 1) {
+          etaText = '余量充裕 · 可持续至重置';
+          depleteLabel = '余量充裕 · 可持续至重置';
+        } else {
+          etaText = `重置时预计余 ${Math.round(projectedRemainAtReset)}%`;
+          depleteLabel = `按当前节奏可持续至重置（预计余 ${Math.round(projectedRemainAtReset)}%）`;
+        }
+      } else {
+        etaText = headline;
+        depleteLabel = headline;
+      }
+    } else if (expired) {
+      etaText = '周期已重置 · 待同步';
+      depleteLabel = '周期已重置 · 待同步';
+    }
+    windows.push({
+      kind: meta.kind,
+      shortTag: meta.shortTag,
+      label: meta.label,
+      fullLabel: meta.fullLabel,
+      usedPercent: used,
+      remainingPercent: remPct,
+      minutes,
+      resetsAt,
+      expired,
+      pacePercent,
+      paceDelta,
+      dailyAllowance,
+      etaText,
+      burnPerDay,
+      depleteAt,
+      depleteLabel,
+      gapHours,
+      resetPrediction
+    });
+  }
+  const out = {
+    recordedAt,
+    plan: typeof plan === 'string' ? plan : null,
+    source,
+    windows,
+    _rawSamples: rawSamples
+  };
+  if (extras && typeof extras === 'object') {
+    if (extras.resetCredits) out.resetCredits = extras.resetCredits;
+    if (Array.isArray(extras.extraPools) && extras.extraPools.length) out.extraPools = extras.extraPools;
+    if (extras.credits) out.credits = extras.credits;
+    out._extras = extras;
+  }
+  return out;
+}
+
+function recomputeQuotaSnapshot(q, nowMs = Date.now()) {
+  if (!q || !Array.isArray(q._rawSamples)) return q;
+  const freshExtras = q._extras ? { ...q._extras } : null;
+  if (freshExtras && freshExtras.resetCredits) {
+    const rawCreds = Array.isArray(freshExtras.resetCredits.credits) ? freshExtras.resetCredits.credits : [];
+    const liveCreds = rawCreds.filter(c => !c?.expiresAt || c.expiresAt > nowMs);
+    const cnt = rawCreds.length ? liveCreds.length : Number(freshExtras.resetCredits.availableCount || 0);
+    freshExtras.resetCredits = cnt > 0 ? { availableCount: cnt, credits: liveCreds } : null;
+  }
+  if (freshExtras && Array.isArray(freshExtras.extraPools)) {
+    freshExtras.extraPools = freshExtras.extraPools.map(ep => {
+      if (!Array.isArray(ep._rawSamples)) {
+        const liveWins = Array.isArray(ep.windows) ? ep.windows.filter(w => !w.expired && (!Number.isFinite(w.resetsAt) || w.resetsAt > nowMs)) : [];
+        return { ...ep, windows: liveWins };
+      }
+      const re = normalizeQuotaWindows(ep._rawSamples, q.plan, q.recordedAt, q.source, null, nowMs);
+      const liveWins = (re ? re.windows : ep.windows || []).filter(w => !w.expired);
+      return {
+        limitId: ep.limitId,
+        limitName: ep.limitName,
+        windows: liveWins
+      };
+    }).filter(ep => ep.windows && ep.windows.length);
+  }
+  const fresh = normalizeQuotaWindows(q._rawSamples, q.plan, q.recordedAt, q.source, freshExtras, nowMs);
+  if (!fresh) return q;
+  // Strip private raw scratch fields before emitting snapshot
+  const clean = {
+    recordedAt: fresh.recordedAt,
+    plan: fresh.plan,
+    source: fresh.source,
+    windows: fresh.windows
+  };
+  if (fresh.resetCredits) clean.resetCredits = fresh.resetCredits;
+  if (fresh.extraPools) clean.extraPools = fresh.extraPools;
+  if (fresh.credits) clean.credits = fresh.credits;
+  return clean;
+}
+
+function isQuotaSampleNewer(next, prev) {
+  if (!prev) return true;
+  const nRst = Number.isFinite(next.reset) ? next.reset : 0;
+  const pRst = Number.isFinite(prev.reset) ? prev.reset : 0;
+  if (nRst && pRst && Math.abs(nRst - pRst) > 120000) return nRst > pRst;
+  return (Number(next.recordedAt) || 0) >= (Number(prev.recordedAt) || 0);
+}
+
+function collectSessionQuotaBundle(parsers, nowMs = Date.now()) {
+  const byPool = new Map(); // poolKey(lower limitId) -> { limitId, limitName, samples: Map(plan\u001fwinKey -> sample) }
+  let latestPlan = null;
+  let latestPlanAt = 0;
+  let maxRecordedAt = 0;
+
+  const ingestSample = (raw) => {
+    if (!raw || typeof raw !== 'object') return;
+    const used = Number(raw.percent ?? raw.usedPercent);
+    if (!Number.isFinite(used) || used < 0 || used > 100) return;
+    const rawMin = raw.minutes;
+    const minutes = (Number.isSafeInteger(rawMin) && rawMin > 0) ? rawMin : null;
+    const reset = normalizeEpochMs(raw.reset ?? raw.resetsAt);
+    const recordedAt = Number.isFinite(raw.recordedAt) ? raw.recordedAt : 0;
+    const limitId = (typeof raw.limitId === 'string' && raw.limitId.trim()) ? raw.limitId.trim().slice(0, 48) : 'codex';
+    const limitName = (typeof raw.limitName === 'string' && raw.limitName.trim()) ? raw.limitName.trim().slice(0, 48) : limitId;
+    const plan = (typeof raw.plan === 'string' && raw.plan.trim()) ? raw.plan.trim() : null;
+    if (recordedAt > maxRecordedAt) maxRecordedAt = recordedAt;
+    if (plan && recordedAt >= latestPlanAt) {
+      latestPlanAt = recordedAt;
+      latestPlan = plan;
+    }
+    const poolKey = limitId.toLowerCase();
+    let pool = byPool.get(poolKey);
+    if (!pool) {
+      pool = { limitId, limitName, samples: new Map() };
+      byPool.set(poolKey, pool);
+    } else if (limitName && limitName !== limitId && pool.limitName === pool.limitId) {
+      pool.limitName = limitName;
+    }
+    const meta = describeQuotaWindow(minutes);
+    const winKey = minutes ? `m:${minutes}` : `k:${meta.kind}`;
+    const planNorm = plan ? plan.toLowerCase() : '';
+    const sKey = `${planNorm}\u001f${winKey}`;
+    const cand = { limitId, limitName, plan, percent: used, minutes, reset, recordedAt };
+    if (isQuotaSampleNewer(cand, pool.samples.get(sKey))) {
+      pool.samples.set(sKey, cand);
+    }
+  };
+
+  for (const p of parsers || []) {
+    if (p?.quotaSamples instanceof Map && p.quotaSamples.size > 0) {
+      for (const s of p.quotaSamples.values()) ingestSample(s);
+    } else if (p?.quota && typeof p.quota === 'object') {
+      const recAt = Number(p.quota.recordedAt || 0);
+      const list = Array.isArray(p.quota._rawSamples) ? p.quota._rawSamples : (Array.isArray(p.quota.windows) ? p.quota.windows : []);
+      for (const w of list) {
+        ingestSample({
+          limitId: w.limitId || p.quota.limitId || 'codex',
+          limitName: w.limitName || p.quota.limitName || 'codex',
+          plan: p.quota.plan || null,
+          percent: w.percent ?? w.usedPercent,
+          minutes: w.minutes,
+          reset: w.reset ?? w.resetsAt,
+          recordedAt: recAt
+        });
+      }
+      if (Array.isArray(p.quota.extraPools)) {
+        for (const ep of p.quota.extraPools) {
+          const epList = Array.isArray(ep?._rawSamples) ? ep._rawSamples : (Array.isArray(ep?.windows) ? ep.windows : []);
+          for (const ew of epList) {
+            ingestSample({
+              limitId: ep.limitId || 'extra',
+              limitName: ep.limitName || ep.limitId || 'extra',
+              plan: p.quota.plan || null,
+              percent: ew.percent ?? ew.usedPercent,
+              minutes: ew.minutes,
+              reset: ew.reset ?? ew.resetsAt,
+              recordedAt: recAt
+            });
+          }
+        }
+      }
+    }
+  }
+  if (!byPool.size) return null;
+  return { byPool, latestPlan, latestPlanAt, recordedAt: maxRecordedAt, nowMs };
+}
+
+function mergeQuotaSnapshots(officialRaw, sessionRaw, nowMs = Date.now()) {
+  const off = officialRaw ? recomputeQuotaSnapshot(officialRaw, nowMs) : null;
+  const sessBundle = (sessionRaw && sessionRaw.byPool instanceof Map)
+    ? sessionRaw
+    : (sessionRaw ? collectSessionQuotaBundle([{ quota: sessionRaw }], nowMs) : null);
+
+  const isLiveWin = w => Boolean(w && !w.expired && (!Number.isFinite(w.resetsAt) || w.resetsAt > nowMs));
+  const winKey = w => (Number.isSafeInteger(w?.minutes) && w.minutes > 0) ? `m:${w.minutes}` : `k:${w?.kind || 'weekly'}`;
+
+  const offPlan = off?.plan ? String(off.plan).trim() : null;
+  const offPlanNorm = offPlan ? offPlan.toLowerCase() : null;
+  const offRecAt = Number(off?.recordedAt || 0);
+  const sessPlan = sessBundle?.latestPlan ? String(sessBundle.latestPlan).trim() : null;
+  const sessPlanNorm = sessPlan ? sessPlan.toLowerCase() : null;
+  const sessPlanAt = Number(sessBundle?.latestPlanAt || 0);
+
+  // 1. Determine current active plan FIRST (strictly by latest recordedAt; never fall back to older mismatched plan)
+  let activePlan = offPlan || sessPlan || null;
+  if (offPlanNorm && sessPlanNorm && offPlanNorm !== sessPlanNorm) {
+    activePlan = sessPlanAt > offRecAt ? sessPlan : offPlan;
+  } else if (!offPlanNorm && sessPlanNorm) {
+    activePlan = sessPlan;
+  }
+  const activePlanNorm = activePlan ? activePlan.toLowerCase() : null;
+  const officialMatchesPlan = Boolean(off && (!activePlanNorm || !offPlanNorm || offPlanNorm === activePlanNorm));
+
+  const buildSessionPoolWindows = (poolKey) => {
+    const pool = sessBundle?.byPool?.get(poolKey);
+    if (!pool) return [];
+    const byWin = new Map();
+    for (const s of pool.samples.values()) {
+      const sPlanNorm = s.plan ? s.plan.toLowerCase() : null;
+      if (activePlanNorm && sPlanNorm && sPlanNorm !== activePlanNorm) continue;
+      if (Number.isFinite(s.reset) && s.reset <= nowMs) continue;
+      const meta = describeQuotaWindow(s.minutes);
+      const wk = s.minutes ? `m:${s.minutes}` : `k:${meta.kind}`;
+      if (isQuotaSampleNewer(s, byWin.get(wk))) byWin.set(wk, s);
+    }
+    const out = [];
+    for (const s of byWin.values()) {
+      const norm = normalizeQuotaWindows([s], activePlan || s.plan, s.recordedAt || nowMs, 'session', null, nowMs);
+      if (norm && norm.windows.length && isLiveWin(norm.windows[0])) {
+        out.push({ win: norm.windows[0], recordedAt: s.recordedAt || 0 });
+      }
+    }
+    return out;
+  };
+
+  const mergeWindowSets = (offWins, sessPairs) => {
+    const offMap = new Map();
+    const sessMap = new Map();
+    for (const w of offWins || []) offMap.set(winKey(w), w);
+    for (const sp of sessPairs || []) sessMap.set(winKey(sp.win), sp);
+    const keys = [];
+    const seen = new Set();
+    for (const k of [...offMap.keys(), ...sessMap.keys()]) {
+      if (!seen.has(k)) { seen.add(k); keys.push(k); }
+    }
+    const merged = [];
+    let usedOff = false;
+    let usedSess = false;
+    for (const k of keys) {
+      const ow = offMap.get(k) || null;
+      const sp = sessMap.get(k) || null;
+      const sw = sp ? sp.win : null;
+      const oLive = isLiveWin(ow);
+      const sLive = isLiveWin(sw);
+      if (oLive && !sLive) {
+        merged.push(ow);
+        usedOff = true;
+      } else if (!oLive && sLive) {
+        merged.push(sw);
+        usedSess = true;
+      } else if (oLive && sLive) {
+        const oRst = Number.isFinite(ow.resetsAt) ? ow.resetsAt : 0;
+        const sRst = Number.isFinite(sw.resetsAt) ? sw.resetsAt : 0;
+        let pickSess = false;
+        if (oRst && sRst && Math.abs(sRst - oRst) > 120000) {
+          pickSess = sRst > oRst;
+        } else {
+          pickSess = (sp.recordedAt || 0) > offRecAt;
+        }
+        if (pickSess) { merged.push(sw); usedSess = true; }
+        else { merged.push(ow); usedOff = true; }
+      }
+    }
+    merged.sort((a, b) => (Number(a.minutes) || 10080) - (Number(b.minutes) || 10080));
+    return { windows: merged, usedOff, usedSess };
+  };
+
+  // 2. Merge main 'codex' pool strictly isolated from non-codex pools (e.g. spark)
+  const offMainWins = officialMatchesPlan && Array.isArray(off?.windows) ? off.windows : [];
+  const sessMainPairs = buildSessionPoolWindows('codex');
+  const mainRes = mergeWindowSets(offMainWins, sessMainPairs);
+  let usedOfficial = mainRes.usedOff;
+  let usedSession = mainRes.usedSess;
+
+  // 3. Merge non-codex extraPools by limitId (preserving official extraPools ONLY when plan matches)
+  const extraPoolMap = new Map();
+  if (officialMatchesPlan && Array.isArray(off?.extraPools)) {
+    for (const ep of off.extraPools) {
+      if (!ep?.limitId) continue;
+      const pk = String(ep.limitId).toLowerCase();
+      extraPoolMap.set(pk, { limitId: ep.limitId, limitName: ep.limitName || ep.limitId, offWins: ep.windows || [] });
+    }
+  }
+  if (sessBundle?.byPool) {
+    for (const [pk, pool] of sessBundle.byPool.entries()) {
+      if (pk === 'codex') continue;
+      if (!extraPoolMap.has(pk)) {
+        extraPoolMap.set(pk, { limitId: pool.limitId, limitName: pool.limitName || pool.limitId, offWins: [] });
+      }
+    }
+  }
+  const mergedExtraPools = [];
+  for (const [pk, ep] of extraPoolMap.entries()) {
+    const sessEpPairs = buildSessionPoolWindows(pk);
+    const epRes = mergeWindowSets(ep.offWins, sessEpPairs);
+    if (epRes.windows.length) {
+      if (epRes.usedOff) usedOfficial = true;
+      if (epRes.usedSess) usedSession = true;
+      mergedExtraPools.push({ limitId: ep.limitId, limitName: ep.limitName, windows: epRes.windows });
+    }
+  }
+
+  const hasAnyWindow = mainRes.windows.length > 0 || mergedExtraPools.length > 0;
+  const source = !hasAnyWindow
+    ? 'none'
+    : (usedOfficial && usedSession ? 'mixed' : (usedOfficial ? 'official' : 'session'));
+
+  const out = {
+    source,
+    recordedAt: Math.max(officialMatchesPlan ? offRecAt : 0, Number(sessBundle?.recordedAt || 0)) || nowMs,
+    plan: activePlan,
+    windows: mainRes.windows
+  };
+  // Only carry official entitlements (resetCredits, credits) when official plan matches current active plan
+  if (officialMatchesPlan) {
+    if (off?.resetCredits && Number(off.resetCredits.availableCount || 0) > 0) out.resetCredits = off.resetCredits;
+    if (off?.credits) out.credits = off.credits;
+  }
+  if (mergedExtraPools.length) out.extraPools = mergedExtraPools;
+  return out;
+}
+
+class SessionFileParser {
+  constructor(filename) {
+    this.filename = filename;
+    this._refreshPromise = null;
+    this._refreshQueued = false;
+    this.reset();
+  }
+  reset() {
+    this.offset = 0;
+    this.mtimeMs = 0;
+    this.size = 0;
+    this.ino = 0;
+    this.birthtimeMs = 0;
+    this.headSig = '';
+    this.headSigLen = 0;
+    this.decoder = new StringDecoder('utf8');
+    this.pending = '';
+    this.primaryMetaSeen = false;
+    this.threadId = null;
+    this.parentThreadId = null;
+    this.isSubagent = false;
+    this.agentNickname = '';
+    this.agentRole = '';
+    this.agentPath = '';
+    this.depth = 0;
+    this.startedAt = 0;
+    this.title = '';
+    this.cwd = '';
+    this.folderName = '';
+    this.model = null;
+    this.updatedAt = 0;
+    this.totals = emptyUsage();
+    this.contextUsed = 0;
+    this.contextWindow = 258400;
+    this.contextBreakdown = null;
+    this.compactions = 0;
+    this.cacheHitRate = 0;
+    this.hasCacheSample = false;
+    this.lastSpeed = 0;
+    this.lastFirstTokenMs = null;
+    this.lastDurationMs = null;
+    this.activeTurn = false;
+    this.activePhase = 'idle';
+    this.runningTools = new Map();
+    this.toolHistory = [];
+    this.lastToolKind = null;
+    this.lastToolName = null;
+    this.quota = null;
+    this.quotaSamples = new Map(); // limitId\u001fplan\u001fwinKey -> { limitId, limitName, plan, percent, minutes, reset, recordedAt }
+    this.responses = new Map(); // thread:responseId -> record
+    this.legacyTotals = emptyUsage();
+    this.dailyLegacy = new Map(); // yyyy-mm-dd -> usage
+    this.dailyLegacyModels = new Map(); // yyyy-mm-dd\u001fmodel -> usage
+    this.legacyRequestCount = 0;
+    this.legacyDailyRequests = new Map(); // yyyy-mm-dd -> count
+    this.legacyDailyModelRequests = new Map(); // yyyy-mm-dd\u001fmodel -> count
+    this.legacyHourly = new Map(); // hour(0..23) -> { tokens, billable, requests, costUsd }
+    this.legacyModelStats = new Map(); // model -> { requests, speedSum, speedCount, peakSpeed, ttftSum, ttftCount, ttfts }
+    this.legacyNightRequests = 0;
+    this.legacyPeakSpeed = 0;
+    this.prevLegacyTotal = null;
+    this.pendingLegacySteps = [];
+    this.turnSeq = 0;
+    this.turnHistory = [];
+    this.completedTurns = [];
+    this.completedTurnCount = 0;
+    this.currentTurnAgg = null;
+    this.turnStartAt = 0;
+    this.turnFirstTokenAt = 0;
+    this.turnTtftRecorded = false;
+    this.lastGenAnchorAt = 0;
+    this.turnTools = [];
+    this.waitingForInput = false;
+    this.lastErrorAt = 0;
+    this.completedAt = 0;
+  }
+
+  async refresh() {
+    if (this._refreshPromise) {
+      this._refreshQueued = true;
+      return this._refreshPromise;
+    }
+    const run = async () => {
+      let anyChanged = false;
+      try {
+        do {
+          this._refreshQueued = false;
+          const ch = await this._refreshOnce();
+          if (ch) anyChanged = true;
+        } while (this._refreshQueued);
+      } finally {
+        this._refreshPromise = null;
+      }
+      return anyChanged;
+    };
+    this._refreshPromise = run();
+    return this._refreshPromise;
+  }
+
+  async _refreshOnce() {
+    let handle;
+    try {
+      const preStat = await fsp.stat(this.filename);
+      const sameIdentity = (!this.ino || !preStat.ino || preStat.ino === this.ino)
+        && (!this.birthtimeMs || !preStat.birthtimeMs || Math.abs(preStat.birthtimeMs - this.birthtimeMs) <= 1);
+      if (preStat.size === this.offset && preStat.mtimeMs === this.mtimeMs && sameIdentity) return false;
+      handle = await fsp.open(this.filename, 'r');
+      const stat = await handle.stat();
+      const replacedByMeta = (this.ino && stat.ino && stat.ino !== this.ino)
+        || (this.birthtimeMs && stat.birthtimeMs && Math.abs(stat.birthtimeMs - this.birthtimeMs) > 1);
+      const shrunk = stat.size < this.offset;
+      const sameSizeRewritten = this.offset > 0 && stat.size === this.offset && stat.mtimeMs !== this.mtimeMs;
+      let headMismatch = false;
+      if (!replacedByMeta && !shrunk && !sameSizeRewritten && this.offset > 0 && this.headSig && stat.size > 0) {
+        const sigLen = this.headSigLen > 0 ? this.headSigLen : Buffer.from(this.headSig, 'base64').length;
+        if (sigLen > 0) {
+          if (stat.size < sigLen) {
+            headMismatch = true;
+          } else {
+            const probeBuf = Buffer.alloc(sigLen);
+            const { bytesRead: probeRead } = await handle.read(probeBuf, 0, sigLen, 0);
+            if (probeRead !== sigLen || probeBuf.toString('base64') !== this.headSig) {
+              headMismatch = true;
+            }
+          }
+        }
+      }
+      if (replacedByMeta || shrunk || sameSizeRewritten || headMismatch) {
+        this.reset();
+      }
+      if (stat.size === this.offset && stat.mtimeMs === this.mtimeMs && (!this.ino || stat.ino === this.ino)) return false;
+      this.mtimeMs = stat.mtimeMs;
+      this.size = stat.size;
+      this.ino = Number(stat.ino || 0);
+      this.birthtimeMs = Number(stat.birthtimeMs || 0);
+      const chunk = Buffer.alloc(256 * 1024);
+      let changed = false;
+      while (this.offset < stat.size) {
+        const startOffset = this.offset;
+        const len = Math.min(chunk.length, stat.size - this.offset);
+        const { bytesRead } = await handle.read(chunk, 0, len, this.offset);
+        if (!bytesRead) break;
+        if (startOffset === 0) {
+          const sigSliceLen = Math.min(256, bytesRead);
+          this.headSig = chunk.subarray(0, sigSliceLen).toString('base64');
+          this.headSigLen = sigSliceLen;
+        }
+        this.offset += bytesRead;
+        changed = true;
+        const decoded = this.decoder.write(chunk.subarray(0, bytesRead));
+        const text = this.pending + decoded;
+        const lines = text.split('\n');
+        this.pending = lines.pop() || '';
+        if (this.pending.length > 4 * 1024 * 1024) this.pending = '';
+        for (const line of lines) this.processLine(line);
+      }
+      return changed;
+    } catch {
+      return false;
+    } finally {
+      await handle?.close();
+    }
+  }
+
+  processLine(line) {
+    if (!line || !line.trim()) return;
+    let row;
+    try { row = JSON.parse(line); } catch { return; }
+    const p = row?.payload;
+    if (!p || typeof p !== 'object') return;
+    const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN;
+    if (Number.isFinite(ts) && ts > this.updatedAt) this.updatedAt = ts;
+    const day = Number.isFinite(ts) ? localDay(ts) : null;
+
+    if (row.type === 'session_meta') {
+      // Only the first session_meta defines this file's own identity; forked subagents replay their parent's session_meta later.
+      if (!this.primaryMetaSeen) {
+        this.primaryMetaSeen = true;
+        if (UUID_RE.test(p.id || '')) this.threadId = p.id;
+        const spawnMeta = p.source && typeof p.source === 'object' ? (p.source.subagent?.thread_spawn || null) : null;
+        const pid = UUID_RE.test(p.parent_thread_id || '') ? p.parent_thread_id : (UUID_RE.test(spawnMeta?.parent_thread_id || '') ? spawnMeta.parent_thread_id : null);
+        if (pid) this.parentThreadId = pid;
+        this.isSubagent = Boolean(pid || (p.source && typeof p.source === 'object' && 'subagent' in p.source));
+        const nick = typeof p.agent_nickname === 'string' && p.agent_nickname.trim()
+          ? p.agent_nickname.trim()
+          : (typeof spawnMeta?.agent_nickname === 'string' ? spawnMeta.agent_nickname.trim() : '');
+        if (nick) this.agentNickname = nick.slice(0, 40);
+        const role = typeof p.agent_role === 'string' && p.agent_role.trim()
+          ? p.agent_role.trim()
+          : (typeof spawnMeta?.agent_role === 'string' ? spawnMeta.agent_role.trim() : '');
+        if (role) this.agentRole = role.slice(0, 40);
+        if (typeof spawnMeta?.agent_path === 'string' && spawnMeta.agent_path.trim()) {
+          this.agentPath = spawnMeta.agent_path.trim().slice(0, 96);
+        }
+        this.depth = Number.isInteger(spawnMeta?.depth) ? spawnMeta.depth : (pid ? 1 : 0);
+        const metaTs = typeof p.timestamp === 'string' ? Date.parse(p.timestamp) : ts;
+        if (Number.isFinite(metaTs)) this.startedAt = metaTs;
+        if (Number.isSafeInteger(p.context_window) && p.context_window > 0) this.contextWindow = p.context_window;
+      } else {
+        // Fill missing metadata without ever overwriting identity
+        if (!this.threadId && UUID_RE.test(p.id || '')) this.threadId = p.id;
+      }
+      if (!this.isSubagent && !this.title && typeof p.title === 'string' && p.title.trim()) this.title = p.title.trim().slice(0, 60);
+      if (!this.cwd && typeof p.cwd === 'string' && p.cwd.trim()) {
+        this.cwd = p.cwd.trim();
+        this.folderName = path.basename(this.cwd) || '';
+      }
+      return;
+    }
+    if (row.type === 'turn_context') {
+      if (typeof p.model === 'string' && p.model.trim()) this.model = p.model.trim();
+      if (Number.isSafeInteger(p.model_context_window) && p.model_context_window > 0) this.contextWindow = p.model_context_window;
+      if (typeof p.cwd === 'string' && p.cwd.trim()) {
+        this.cwd = p.cwd.trim();
+        this.folderName = path.basename(this.cwd) || '';
+      }
+      return;
+    }
+    if (row.type === 'token_usage_record') {
+      const usage = parseUsage(p.usage);
+      const pTid = UUID_RE.test(p.thread_id || '') ? p.thread_id : null;
+      // Ignore parent thread token_usage_record replayed inside a forked subagent rollout
+      if (this.isSubagent && pTid && this.threadId && pTid !== this.threadId) return;
+      const tid = pTid || this.threadId;
+      const rid = typeof p.response_id === 'string' && p.response_id ? p.response_id : null;
+      if (!usage || !rid) return;
+      if (!this.threadId && tid) this.threadId = tid;
+      const model = (typeof p.model === 'string' && p.model) || (typeof p.model_name === 'string' && p.model_name) || this.model || '未知模型';
+      const key = `${tid || 'local'}:${rid}`;
+      const isDup = this.responses.has(key);
+      const reconciled = !isDup ? this.reconcilePendingLegacyStep(usage, rid, Number.isFinite(ts) ? ts : null) : null;
+      let durationMs = Number.isFinite(p.duration_ms) && p.duration_ms > 0 ? p.duration_ms : null;
+      let firstTokenMs = Number.isFinite(p.time_to_first_token_ms) && p.time_to_first_token_ms >= 0 ? p.time_to_first_token_ms : null;
+      if (durationMs == null && Number.isFinite(ts)) {
+        const anchor = this.lastGenAnchorAt || this.turnStartAt;
+        if (anchor && ts > anchor && ts - anchor < 180000) durationMs = ts - anchor;
+      }
+      if (durationMs == null && reconciled && Number.isFinite(reconciled.durationMs) && reconciled.durationMs > 0) {
+        durationMs = reconciled.durationMs;
+      }
+      if (firstTokenMs == null && !this.turnTtftRecorded && this.turnStartAt && this.turnFirstTokenAt > this.turnStartAt && this.turnFirstTokenAt - this.turnStartAt < 120000) {
+        firstTokenMs = this.turnFirstTokenAt - this.turnStartAt;
+        this.turnTtftRecorded = true;
+      }
+      if (firstTokenMs == null && reconciled && Number.isFinite(reconciled.firstTokenMs) && reconciled.firstTokenMs >= 0) {
+        firstTokenMs = reconciled.firstTokenMs;
+      }
+      const denomMs = durationMs && firstTokenMs != null && firstTokenMs < durationMs ? durationMs - firstTokenMs : durationMs;
+      const rawSpeed = denomMs && denomMs >= 350 && usage.output_tokens >= 12 ? Math.min(260, (usage.output_tokens * 1000) / denomMs) : 0;
+      let speed = rawSpeed >= 1.2 ? rawSpeed : 0;
+      if (speed === 0 && reconciled && Number.isFinite(reconciled.speed) && reconciled.speed >= 1.2) {
+        speed = reconciled.speed;
+      }
+      const cacheRate = usage.input_tokens > 0 ? (usage.cached_input_tokens / usage.input_tokens) * 100 : 0;
+      const compacted = this.contextUsed > 40000 && usage.total_tokens < this.contextUsed * 0.62;
+      this.responses.set(key, {
+        key, threadId: tid, responseId: rid, model, usage, day,
+        timestamp: typeof row.timestamp === 'string' ? row.timestamp : null,
+        tsMs: Number.isFinite(ts) ? ts : null,
+        durationMs, firstTokenMs, speed, cacheRate, compacted
+      });
+      if (!isDup) {
+        const lateFromPriorTurn = Boolean(reconciled && reconciled.turnSeq !== this.turnSeq);
+        const skipTurnAgg = Boolean(reconciled && (reconciled.finalized || reconciled.turnSeq !== this.turnSeq));
+        if (!lateFromPriorTurn) {
+          this.applyLatestTurnMetrics(usage, speed, firstTokenMs, durationMs, cacheRate, model, row.timestamp, { skipTurnAgg, responseId: rid });
+        }
+      }
+      if (Number.isFinite(ts)) this.lastGenAnchorAt = ts;
+      const cum = parseUsage(p.thread_token_usage);
+      if (cum && cum.total_tokens > this.totals.total_tokens) this.totals = cum;
+      return;
+    }
+    if (row.type === 'response_item') {
+      if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+        const callId = String(p.call_id || p.id || Math.random());
+        const name = typeof p.name === 'string' ? p.name.slice(0, 64) : 'tool';
+        const kind = /image|view/i.test(name) ? 'ImageView' : /patch|edit|write/i.test(name) ? 'FileChange' : 'CommandExecution';
+        this.runningTools.set(callId, { name, kind, startedAt: Number.isFinite(ts) ? ts : Date.now() });
+        this.recordTurnStepStart(callId, name, kind);
+        if (/ask_user|request_user_input|ask_question|confirm/i.test(name)) this.waitingForInput = true;
+        this.lastToolName = name;
+        this.lastToolKind = kind;
+        this.activeTurn = true;
+        this.activePhase = 'tool';
+      } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
+        const cid = p.call_id ? String(p.call_id) : '';
+        const started = cid ? this.runningTools.get(cid) : null;
+        if (cid) this.runningTools.delete(cid);
+        if (started) {
+          const dur = Number.isFinite(ts) && started.startedAt ? Math.max(0, ts - started.startedAt) : null;
+          const outStr = typeof p.output === 'string' ? p.output.slice(0, 120) : '';
+          const isErr = Boolean(p.is_error || p.error || /^error\b|failed|exit code [1-9]/i.test(outStr));
+          this.recordToolCall(started.name, started.kind, row.timestamp, dur, !isErr);
+          this.recordTurnStepEnd(cid, dur, !isErr, ts);
+          if (/ask_user|request_user_input|ask_question|confirm/i.test(started.name)) this.waitingForInput = false;
+        }
+        if (Number.isFinite(ts)) this.lastGenAnchorAt = ts;
+        if (this.activeTurn) this.activePhase = this.runningTools.size > 0 ? 'tool' : 'generating';
+      } else if (p.type === 'reasoning') {
+        this.activeTurn = true;
+        this.activePhase = 'thinking';
+      } else if (p.type === 'message' && p.role === 'assistant') {
+        if (!this.turnFirstTokenAt && Number.isFinite(ts)) this.turnFirstTokenAt = ts;
+        if (this.activeTurn) this.activePhase = 'generating';
+      }
+      return;
+    }
+    if (row.type === 'event_msg') {
+      if (p.type === 'task_started') {
+        this.turnSeq += 1;
+        this.pendingLegacySteps = this.pendingLegacySteps.filter(it => Boolean(it && it.responseId));
+        for (const it of this.pendingLegacySteps) {
+          it.finalized = true;
+          it.turnAggRef = null;
+        }
+        this.activeTurn = true;
+        this.activePhase = 'thinking';
+        this.runningTools.clear();
+        this.turnTools = [];
+        this.waitingForInput = false;
+        this.turnStartAt = Number.isFinite(ts) ? ts : Date.now();
+        this.lastGenAnchorAt = this.turnStartAt;
+        this.turnFirstTokenAt = 0;
+        this.turnTtftRecorded = false;
+        const turnId = (typeof p.turn_id === 'string' && p.turn_id.trim()) ? p.turn_id.trim().slice(0, 96)
+          : ((typeof p.id === 'string' && p.id.trim()) ? p.id.trim().slice(0, 96) : null);
+        this.currentTurnAgg = {
+          startedAt: this.turnStartAt,
+          turnId,
+          responseIds: [],
+          lastResponseId: null,
+          model: this.model || 'Codex',
+          usage: emptyUsage(),
+          steps: 0,
+          speedSum: 0,
+          speedCount: 0,
+          costUsd: 0,
+          cacheSavedUsd: 0
+        };
+      } else if (p.type === 'task_complete') {
+        this.activeTurn = false;
+        this.waitingForInput = false;
+        this.runningTools.clear();
+        for (const st of this.turnTools) if (st.status === 'active') st.status = 'done';
+        if (Number.isFinite(ts)) this.completedAt = ts;
+        this.finalizeTurnAgg(Number.isFinite(ts) ? ts : Date.now());
+        this.activePhase = Number.isFinite(ts) && Date.now() - ts < 6000 ? 'completed' : 'idle';
+      } else if (p.type === 'turn_aborted') {
+        this.activeTurn = false;
+        this.waitingForInput = false;
+        this.runningTools.clear();
+        this.finalizeTurnAgg(Number.isFinite(ts) ? ts : Date.now());
+        this.activePhase = 'idle';
+      } else if (p.type === 'exec_command_begin' || p.type === 'patch_apply_begin' || p.type === 'mcp_tool_call_begin') {
+        const id = String(p.call_id || p.id || p.type);
+        const kind = p.type === 'patch_apply_begin' ? 'FileChange' : p.type === 'mcp_tool_call_begin' ? 'Extension' : 'CommandExecution';
+        const name = typeof p.tool_name === 'string' ? p.tool_name : (p.type === 'patch_apply_begin' ? 'apply_patch' : p.type === 'mcp_tool_call_begin' ? 'mcp_tool' : 'shell');
+        this.runningTools.set(id, { name, kind, startedAt: Number.isFinite(ts) ? ts : Date.now() });
+        this.recordTurnStepStart(id, name, kind);
+        if (/ask_user|request_user_input|ask_question|confirm/i.test(name)) this.waitingForInput = true;
+        this.lastToolKind = kind;
+        this.lastToolName = name;
+        this.activeTurn = true;
+        this.activePhase = 'tool';
+      } else if (p.type === 'exec_command_end' || p.type === 'patch_apply_end' || p.type === 'mcp_tool_call_end') {
+        const cid = String(p.call_id || p.id || p.type);
+        const started = this.runningTools.get(cid);
+        this.runningTools.delete(cid);
+        if (started) {
+          const dur = Number.isFinite(ts) && started.startedAt ? Math.max(0, ts - started.startedAt) : null;
+          const ok = !(Number.isInteger(p.exit_code) && p.exit_code !== 0) && !p.error && p.success !== false;
+          this.recordToolCall(started.name, started.kind, row.timestamp, dur, ok);
+          this.recordTurnStepEnd(cid, dur, ok, ts);
+          if (/ask_user|request_user_input|ask_question|confirm/i.test(started.name)) this.waitingForInput = false;
+        }
+        if (Number.isFinite(ts)) this.lastGenAnchorAt = ts;
+        if (this.activeTurn) this.activePhase = this.runningTools.size > 0 ? 'tool' : 'generating';
+      } else if (p.type === 'token_count') {
+        const info = p.info;
+        if (info && typeof info === 'object') {
+          if (Number.isSafeInteger(info.model_context_window) && info.model_context_window > 0) {
+            this.contextWindow = info.model_context_window;
+          }
+          const last = parseUsage(info.last_token_usage);
+          const total = parseUsage(info.total_token_usage);
+          const isNewTotal = Boolean(total && (!this.prevLegacyTotal || total.total_tokens > this.prevLegacyTotal.total_tokens));
+          const legacyStepEvent = this.responses.size === 0 && (isNewTotal || (!total && Boolean(last)));
+          let stepSpeed = 0;
+          let stepTtft = null;
+          let stepElapsed = null;
+          let stepDelta = null;
+          const mName = this.model || 'Codex';
+
+          if (total && total.total_tokens >= this.totals.total_tokens) {
+            if (isNewTotal) {
+              const prev = this.prevLegacyTotal || emptyUsage();
+              stepDelta = {
+                input_tokens: Math.max(0, total.input_tokens - prev.input_tokens),
+                cached_input_tokens: Math.max(0, total.cached_input_tokens - prev.cached_input_tokens),
+                output_tokens: Math.max(0, total.output_tokens - prev.output_tokens),
+                reasoning_output_tokens: Math.max(0, total.reasoning_output_tokens - prev.reasoning_output_tokens),
+                total_tokens: Math.max(0, total.total_tokens - prev.total_tokens)
+              };
+            }
+            this.prevLegacyTotal = total;
+            this.totals = total;
+          }
+
+          if (legacyStepEvent) {
+            const metricUsage = last || stepDelta;
+            const anchor = this.lastGenAnchorAt || this.turnStartAt;
+            stepElapsed = anchor && Number.isFinite(ts) && ts > anchor ? ts - anchor : null;
+            stepTtft = this.turnStartAt && this.turnFirstTokenAt && this.turnFirstTokenAt > this.turnStartAt ? this.turnFirstTokenAt - this.turnStartAt : null;
+            const denom = stepElapsed && stepElapsed < 120000 ? stepElapsed : null;
+            stepSpeed = denom && denom >= 350 && metricUsage && metricUsage.output_tokens >= 12
+              ? Math.min(260, (metricUsage.output_tokens * 1000) / denom)
+              : this.lastSpeed;
+            const cacheRate = metricUsage && metricUsage.input_tokens > 0 ? (metricUsage.cached_input_tokens / metricUsage.input_tokens) * 100 : 0;
+
+            // Unbounded legacy aggregate counters (covers both total_token_usage and last_token_usage-only turns)
+            const aggUsage = stepDelta || last;
+            const hr = Number.isFinite(ts) ? new Date(ts).getHours() : -1;
+            let stepCostUsd = 0;
+            let recordedSpeed = 0;
+            if (aggUsage) {
+              const est = estimateUsageCost(aggUsage, mName);
+              stepCostUsd = est.costUsd;
+              const bill = Math.max(0, (aggUsage.total_tokens || 0) - (aggUsage.cached_input_tokens || 0));
+              addUsage(this.legacyTotals, aggUsage);
+              if (!total) addUsage(this.totals, aggUsage);
+              this.legacyRequestCount += 1;
+              if (day) {
+                const bucket = this.dailyLegacy.get(day) || emptyUsage();
+                addUsage(bucket, aggUsage);
+                this.dailyLegacy.set(day, bucket);
+                const dmKey = day + '\u001f' + mName;
+                const dmBucket = this.dailyLegacyModels.get(dmKey) || emptyUsage();
+                addUsage(dmBucket, aggUsage);
+                this.dailyLegacyModels.set(dmKey, dmBucket);
+                this.legacyDailyRequests.set(day, (this.legacyDailyRequests.get(day) || 0) + 1);
+                this.legacyDailyModelRequests.set(dmKey, (this.legacyDailyModelRequests.get(dmKey) || 0) + 1);
+              }
+              if (hr >= 0 && hr <= 23) {
+                let hb = this.legacyHourly.get(hr);
+                if (!hb) {
+                  hb = { tokens: 0, billable: 0, requests: 0, costUsd: 0 };
+                  this.legacyHourly.set(hr, hb);
+                }
+                hb.tokens += aggUsage.total_tokens || 0;
+                hb.billable += bill;
+                hb.requests += 1;
+                hb.costUsd += est.costUsd;
+                if (hr < 5) this.legacyNightRequests += 1;
+              }
+              let lm = this.legacyModelStats.get(mName);
+              if (!lm) {
+                lm = { requests: 0, speedSum: 0, speedCount: 0, peakSpeed: 0, ttftSum: 0, ttftCount: 0, ttfts: [] };
+                this.legacyModelStats.set(mName, lm);
+              }
+              lm.requests += 1;
+              if (Number.isFinite(stepSpeed) && stepSpeed >= 1.2 && stepSpeed < 500) {
+                recordedSpeed = stepSpeed;
+                lm.speedSum += stepSpeed;
+                lm.speedCount += 1;
+                if (stepSpeed > lm.peakSpeed) lm.peakSpeed = stepSpeed;
+                if (stepSpeed > this.legacyPeakSpeed) this.legacyPeakSpeed = stepSpeed;
+              }
+              if (Number.isFinite(stepTtft) && stepTtft >= 0 && stepTtft < 120000) {
+                lm.ttftSum += stepTtft;
+                lm.ttftCount += 1;
+                if (lm.ttfts.length < 512) lm.ttfts.push(stepTtft);
+              }
+            }
+
+            if (last) {
+              const reqRid = typeof p.response_id === 'string' && p.response_id ? p.response_id : (typeof info.response_id === 'string' && info.response_id ? info.response_id : null);
+              const applied = this.applyLatestTurnMetrics(last, stepSpeed, stepTtft, stepElapsed, cacheRate, mName, row.timestamp, { responseId: reqRid });
+              this.pendingLegacySteps.push({
+                usage: { ...last },
+                aggUsage: aggUsage ? { ...aggUsage } : { ...last },
+                day: day || null,
+                model: mName,
+                hour: hr,
+                stepCostUsd,
+                durationMs: stepElapsed,
+                firstTokenMs: stepTtft,
+                speed: recordedSpeed,
+                costUsd: applied.costUsd,
+                cacheSavedUsd: applied.cacheSavedUsd,
+                effSpeed: applied.effSpeed,
+                turnSeq: this.turnSeq,
+                finalized: false,
+                tsMs: Number.isFinite(ts) ? ts : null,
+                responseId: reqRid,
+                turnHistoryItem: applied.turnHistoryItem,
+                turnAggRef: this.currentTurnAgg || null
+              });
+              if (this.pendingLegacySteps.length > 32) this.pendingLegacySteps.shift();
+              if (Number.isFinite(ts)) this.lastGenAnchorAt = ts;
+            }
+          }
+        }
+        if (p.rate_limits && typeof p.rate_limits === 'object') {
+          const rl = p.rate_limits;
+          const recAt = Number.isFinite(ts) ? ts : Date.now();
+          const rawLid = rl.limit_id ?? rl.limitId ?? null;
+          const limitId = (typeof rawLid === 'string' && rawLid.trim()) ? rawLid.trim().slice(0, 48) : 'codex';
+          const rawLname = rl.limit_name ?? rl.limitName ?? null;
+          const limitName = (typeof rawLname === 'string' && rawLname.trim()) ? rawLname.trim().slice(0, 48) : limitId;
+          const plan = (typeof rl.plan_type === 'string' && rl.plan_type.trim()) ? rl.plan_type.trim() : null;
+          const planNorm = plan ? plan.toLowerCase() : '';
+          for (const rawW of [rl.primary, rl.secondary]) {
+            if (!rawW || typeof rawW !== 'object') continue;
+            const used = Number(rawW.percent ?? rawW.usedPercent ?? rawW.used_percent);
+            if (!Number.isFinite(used) || used < 0 || used > 100) continue;
+            const rawMin = rawW.minutes ?? rawW.windowDurationMins ?? rawW.window_minutes;
+            const minutes = (Number.isSafeInteger(rawMin) && rawMin > 0) ? rawMin : null;
+            const reset = normalizeEpochMs(rawW.reset ?? rawW.resetsAt ?? rawW.resets_at);
+            const meta = describeQuotaWindow(minutes);
+            const wk = minutes ? `m:${minutes}` : `k:${meta.kind}`;
+            const sKey = `${limitId.toLowerCase()}\u001f${planNorm}\u001f${wk}`;
+            const cand = { limitId, limitName, plan, percent: used, minutes, reset, recordedAt: recAt };
+            if (isQuotaSampleNewer(cand, this.quotaSamples.get(sKey))) {
+              this.quotaSamples.set(sKey, cand);
+            }
+          }
+          if (limitId.toLowerCase() === 'codex') {
+            const codexSamples = [...this.quotaSamples.values()].filter(s => s.limitId.toLowerCase() === 'codex' && (!planNorm || !s.plan || s.plan.toLowerCase() === planNorm));
+            const q = normalizeQuotaWindows(codexSamples, plan, recAt, 'session', null, recAt);
+            if (q && q.windows.length) this.quota = q;
+          }
+        }
+      }
+    }
+  }
+
+  recordTurnStepStart(id, name, kind) {
+    const clean = String(name || 'tool').slice(0, 48);
+    const label = /ask_user|request_user_input|ask_question|confirm/i.test(clean)
+      ? `等待操作确认：${clean}`
+      : kind === 'FileChange' ? `修改文件 · ${clean}`
+      : kind === 'ImageView' ? `视觉核验 · ${clean}`
+      : kind === 'Extension' ? `调用扩展 · ${clean}`
+      : `运行命令 · ${clean}`;
+    this.turnTools.push({ id, name: clean, kind, label, status: 'active', durationMs: null });
+    if (this.turnTools.length > 16) this.turnTools.shift();
+  }
+
+  recordTurnStepEnd(id, durationMs, ok, ts) {
+    const hit = [...this.turnTools].reverse().find(x => x.id === id && x.status === 'active');
+    if (hit) {
+      hit.status = ok ? 'done' : 'error';
+      hit.durationMs = Number.isFinite(durationMs) ? Math.round(durationMs) : null;
+    }
+    if (!ok) this.lastErrorAt = Number.isFinite(ts) ? ts : Date.now();
+  }
+
+  recordToolCall(name, kind, timestamp, durationMs, ok = true) {
+    this.toolHistory.push({
+      name: String(name || 'tool').slice(0, 64),
+      kind: kind || 'CommandExecution',
+      timestamp: typeof timestamp === 'string' ? timestamp : null,
+      durationMs: Number.isFinite(durationMs) ? Math.round(durationMs) : null,
+      ok: Boolean(ok),
+      model: this.model || 'Codex'
+    });
+    if (this.toolHistory.length > 120) this.toolHistory.shift();
+  }
+
+  reconcilePendingLegacyStep(usage, responseId = null, tsMs = null) {
+    if (!this.pendingLegacySteps.length || !usage) return null;
+    let idx = -1;
+    if (responseId) {
+      for (let i = this.pendingLegacySteps.length - 1; i >= 0; i--) {
+        const item = this.pendingLegacySteps[i];
+        if (item && item.responseId && item.responseId === responseId) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) {
+      for (let i = this.pendingLegacySteps.length - 1; i >= 0; i--) {
+        const item = this.pendingLegacySteps[i];
+        if (!item || item.responseId || item.turnSeq !== this.turnSeq) continue;
+        if (item.finalized) {
+          if (!Number.isFinite(tsMs) || !Number.isFinite(item.tsMs) || Math.abs(tsMs - item.tsMs) > 5000) continue;
+        } else if (this.currentTurnAgg && item.turnAggRef && item.turnAggRef !== this.currentTurnAgg) {
+          continue;
+        }
+        if (item.usage.total_tokens === usage.total_tokens
+          && item.usage.input_tokens === usage.input_tokens
+          && item.usage.cached_input_tokens === usage.cached_input_tokens
+          && item.usage.output_tokens === usage.output_tokens
+          && item.usage.reasoning_output_tokens === usage.reasoning_output_tokens) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) {
+      if (this.pendingLegacySteps.some(it => it && it.finalized && !it.responseId)) {
+        this.pendingLegacySteps = this.pendingLegacySteps.filter(it => !(it && it.finalized && !it.responseId));
+      }
+      return null;
+    }
+    const [matched] = this.pendingLegacySteps.splice(idx, 1);
+    // Roll back speculative contribution from legacy cumulative ledger so mixed legacy+modern sessions neither double-count nor erase prior legacy turns
+    const subU = (dst, src) => {
+      if (!dst || !src) return;
+      dst.input_tokens = Math.max(0, (dst.input_tokens || 0) - (src.input_tokens || 0));
+      dst.cached_input_tokens = Math.max(0, (dst.cached_input_tokens || 0) - (src.cached_input_tokens || 0));
+      dst.output_tokens = Math.max(0, (dst.output_tokens || 0) - (src.output_tokens || 0));
+      dst.reasoning_output_tokens = Math.max(0, (dst.reasoning_output_tokens || 0) - (src.reasoning_output_tokens || 0));
+      dst.total_tokens = Math.max(0, (dst.total_tokens || 0) - (src.total_tokens || 0));
+    };
+    const au = matched.aggUsage || matched.usage;
+    subU(this.legacyTotals, au);
+    this.legacyRequestCount = Math.max(0, this.legacyRequestCount - 1);
+    if (matched.day) {
+      const dl = this.dailyLegacy.get(matched.day);
+      if (dl) {
+        subU(dl, au);
+        if (dl.total_tokens <= 0) this.dailyLegacy.delete(matched.day);
+      }
+      const dmKey = matched.day + '\u001f' + (matched.model || 'Codex');
+      const dlm = this.dailyLegacyModels.get(dmKey);
+      if (dlm) {
+        subU(dlm, au);
+        if (dlm.total_tokens <= 0) this.dailyLegacyModels.delete(dmKey);
+      }
+      const dr = (this.legacyDailyRequests.get(matched.day) || 0) - 1;
+      if (dr <= 0) this.legacyDailyRequests.delete(matched.day);
+      else this.legacyDailyRequests.set(matched.day, dr);
+      const dmr = (this.legacyDailyModelRequests.get(dmKey) || 0) - 1;
+      if (dmr <= 0) this.legacyDailyModelRequests.delete(dmKey);
+      else this.legacyDailyModelRequests.set(dmKey, dmr);
+    }
+    if (Number.isInteger(matched.hour) && matched.hour >= 0 && matched.hour <= 23) {
+      const hb = this.legacyHourly.get(matched.hour);
+      if (hb) {
+        const bill = Math.max(0, (au.total_tokens || 0) - (au.cached_input_tokens || 0));
+        hb.tokens = Math.max(0, (hb.tokens || 0) - (au.total_tokens || 0));
+        hb.billable = Math.max(0, (hb.billable || 0) - bill);
+        hb.requests = Math.max(0, (hb.requests || 0) - 1);
+        hb.costUsd = Math.max(0, (hb.costUsd || 0) - (matched.stepCostUsd || 0));
+        if (hb.requests <= 0 && hb.tokens <= 0) this.legacyHourly.delete(matched.hour);
+      }
+      if (matched.hour < 5) this.legacyNightRequests = Math.max(0, this.legacyNightRequests - 1);
+    }
+    const lm = this.legacyModelStats.get(matched.model || 'Codex');
+    if (lm) {
+      lm.requests = Math.max(0, lm.requests - 1);
+      if (Number.isFinite(matched.speed) && matched.speed >= 1.2 && lm.speedCount > 0) {
+        lm.speedSum = Math.max(0, lm.speedSum - matched.speed);
+        lm.speedCount = Math.max(0, lm.speedCount - 1);
+        if (lm.speedCount === 0) lm.peakSpeed = 0;
+      }
+      if (Number.isFinite(matched.firstTokenMs) && matched.firstTokenMs >= 0 && lm.ttftCount > 0) {
+        lm.ttftSum = Math.max(0, lm.ttftSum - matched.firstTokenMs);
+        lm.ttftCount = Math.max(0, lm.ttftCount - 1);
+        const ti = lm.ttfts.lastIndexOf(matched.firstTokenMs);
+        if (ti >= 0) lm.ttfts.splice(ti, 1);
+      }
+      if (lm.requests <= 0) this.legacyModelStats.delete(matched.model || 'Codex');
+    }
+    if (this.legacyRequestCount === 0) this.legacyPeakSpeed = 0;
+
+    const fromPriorTurn = matched.turnSeq !== this.turnSeq;
+    if (!fromPriorTurn) {
+      let thIdx = matched.turnHistoryItem ? this.turnHistory.lastIndexOf(matched.turnHistoryItem) : -1;
+      if (thIdx < 0 && matched.responseId) {
+        for (let i = this.turnHistory.length - 1; i >= 0; i--) {
+          if (this.turnHistory[i] && this.turnHistory[i].responseId === matched.responseId) {
+            thIdx = i;
+            break;
+          }
+        }
+      }
+      if (thIdx >= 0) this.turnHistory.splice(thIdx, 1);
+    }
+    if (!matched.finalized && !fromPriorTurn && this.currentTurnAgg && (!matched.turnAggRef || this.currentTurnAgg === matched.turnAggRef) && this.currentTurnAgg.steps > 0) {
+      const agg = this.currentTurnAgg;
+      subU(agg.usage, matched.usage);
+      agg.steps = Math.max(0, agg.steps - 1);
+      agg.costUsd = Math.max(0, agg.costUsd - (matched.costUsd || 0));
+      agg.cacheSavedUsd = Math.max(0, agg.cacheSavedUsd - (matched.cacheSavedUsd || 0));
+      if (matched.effSpeed > 0 && agg.speedCount > 0) {
+        agg.speedSum = Math.max(0, agg.speedSum - matched.effSpeed);
+        agg.speedCount = Math.max(0, agg.speedCount - 1);
+      }
+    }
+    return matched;
+  }
+
+  applyLatestTurnMetrics(usage, speed, firstTokenMs, durationMs, cacheRate, model, timestamp, opts = null) {
+    const cap = this.contextWindow || 258400;
+    const compacted = this.contextUsed > 40000 && usage.total_tokens < this.contextUsed * 0.62;
+    if (compacted) this.compactions += 1;
+    this.contextUsed = usage.total_tokens;
+    let uncached = Math.max(0, usage.input_tokens - usage.cached_input_tokens);
+    let cached = usage.cached_input_tokens;
+    let reasoning = usage.reasoning_output_tokens;
+    let output = Math.max(0, usage.output_tokens - reasoning);
+    const sum = uncached + cached + output + reasoning;
+    if (sum > cap) {
+      const scale = cap / sum;
+      uncached = Math.floor(uncached * scale);
+      cached = Math.floor(cached * scale);
+      output = Math.floor(output * scale);
+      reasoning = Math.max(0, cap - uncached - cached - output);
+    }
+    this.contextBreakdown = {
+      uncached, cached, output, reasoning,
+      remaining: Math.max(0, cap - (uncached + cached + output + reasoning))
+    };
+    this.cacheHitRate = Math.round(cacheRate * 10) / 10;
+    if (usage.input_tokens > 0) this.hasCacheSample = true;
+    if (Number.isFinite(speed) && speed >= 1.2) this.lastSpeed = Math.round(speed * 10) / 10;
+    if (firstTokenMs != null) this.lastFirstTokenMs = Math.round(firstTokenMs);
+    if (durationMs != null) this.lastDurationMs = Math.round(durationMs);
+    const { costUsd, cacheSavedUsd } = estimateUsageCost(usage, model || this.model);
+    const cachedTokens = usage.cached_input_tokens || 0;
+    const billableTokens = Math.max(0, (usage.total_tokens || 0) - cachedTokens);
+    const rid = (opts && typeof opts.responseId === 'string' && opts.responseId) ? opts.responseId : null;
+    const turnHistoryItem = {
+      speed: this.lastSpeed,
+      cacheRate: this.cacheHitRate,
+      tokens: usage.total_tokens,
+      cachedTokens,
+      billableTokens,
+      outputTokens: usage.output_tokens,
+      costUsd,
+      cacheSavedUsd,
+      compacted,
+      model: model || this.model || 'Codex',
+      firstTokenMs: this.lastFirstTokenMs,
+      durationMs: this.lastDurationMs,
+      timestamp: timestamp || null,
+      ...(rid ? { responseId: rid } : {})
+    };
+    this.turnHistory.push(turnHistoryItem);
+    if (this.turnHistory.length > 32) this.turnHistory.shift();
+    const effSpeed = Number.isFinite(speed) && speed >= 1.2 ? speed : (this.lastSpeed >= 1.2 ? this.lastSpeed : 0);
+    if (this.currentTurnAgg && !(opts && opts.skipTurnAgg)) {
+      addUsage(this.currentTurnAgg.usage, usage);
+      this.currentTurnAgg.steps += 1;
+      this.currentTurnAgg.costUsd += costUsd;
+      this.currentTurnAgg.cacheSavedUsd += cacheSavedUsd;
+      if (model) this.currentTurnAgg.model = model;
+      if (rid) {
+        if (!Array.isArray(this.currentTurnAgg.responseIds)) this.currentTurnAgg.responseIds = [];
+        if (!this.currentTurnAgg.responseIds.includes(rid)) {
+          this.currentTurnAgg.responseIds.push(rid);
+          if (this.currentTurnAgg.responseIds.length > 8) this.currentTurnAgg.responseIds.shift();
+        }
+        this.currentTurnAgg.lastResponseId = rid;
+      }
+      if (effSpeed > 0) {
+        this.currentTurnAgg.speedSum += effSpeed;
+        this.currentTurnAgg.speedCount += 1;
+      }
+    }
+    return { costUsd, cacheSavedUsd, effSpeed, turnHistoryItem };
+  }
+
+  finalizeTurnAgg(endTs) {
+    const agg = this.currentTurnAgg;
+    this.currentTurnAgg = null;
+    for (const it of this.pendingLegacySteps) {
+      if (!it) continue;
+      it.finalized = true;
+      it.turnAggRef = null;
+    }
+    if (!agg || agg.steps <= 0 || !agg.usage.total_tokens) return;
+    const u = agg.usage;
+    const cachedTokens = u.cached_input_tokens || 0;
+    const billableTokens = Math.max(0, u.total_tokens - cachedTokens);
+    const cacheRate = u.input_tokens > 0 ? Math.round((cachedTokens / u.input_tokens) * 1000) / 10 : 0;
+    const avgSpeed = agg.speedCount > 0 ? Math.round((agg.speedSum / agg.speedCount) * 10) / 10 : (this.lastSpeed || 0);
+    const dur = agg.startedAt && endTs > agg.startedAt ? Math.min(3600000, endTs - agg.startedAt) : (this.lastDurationMs || null);
+    const turnIndex = this.completedTurnCount;
+    this.completedTurnCount += 1;
+    this.completedTurns.push({
+      turnIndex,
+      ...(agg.turnId ? { turnId: agg.turnId } : {}),
+      ...(agg.lastResponseId ? { responseId: agg.lastResponseId } : {}),
+      ...(Array.isArray(agg.responseIds) && agg.responseIds.length ? { responseIds: agg.responseIds.slice(-8) } : {}),
+      model: agg.model || this.model || 'Codex',
+      tokens: u.total_tokens,
+      cachedTokens,
+      billableTokens,
+      outputTokens: u.output_tokens || 0,
+      cacheRate,
+      speed: avgSpeed,
+      costUsd: Math.round(agg.costUsd * 10000) / 10000,
+      cacheSavedUsd: Math.round(agg.cacheSavedUsd * 10000) / 10000,
+      steps: agg.steps,
+      durationMs: dur,
+      completedAt: endTs || Date.now()
+    });
+    if (this.completedTurns.length > 32) this.completedTurns.shift();
+  }
+
+  // Serialize aggregate numeric counters & metadata ONLY (zero chat/prompt text) for sub-second cold restarts
+  toCache() {
+    if (!this.offset || this.pending || (this.decoder && this.decoder.lastNeed > 0)) return null;
+    return {
+      schema: SESSION_CACHE_VERSION,
+      offset: this.offset,
+      mtimeMs: this.mtimeMs,
+      size: this.size,
+      ino: this.ino,
+      birthtimeMs: this.birthtimeMs,
+      headSig: this.headSig,
+      headSigLen: this.headSigLen,
+      primaryMetaSeen: this.primaryMetaSeen,
+      threadId: this.threadId,
+      parentThreadId: this.parentThreadId,
+      isSubagent: this.isSubagent,
+      agentNickname: this.agentNickname,
+      agentRole: this.agentRole,
+      agentPath: this.agentPath,
+      depth: this.depth,
+      startedAt: this.startedAt,
+      title: this.title,
+      cwd: this.cwd,
+      folderName: this.folderName,
+      model: this.model,
+      updatedAt: this.updatedAt,
+      totals: this.totals,
+      contextUsed: this.contextUsed,
+      contextWindow: this.contextWindow,
+      contextBreakdown: this.contextBreakdown,
+      compactions: this.compactions,
+      cacheHitRate: this.cacheHitRate,
+      hasCacheSample: this.hasCacheSample,
+      lastSpeed: this.lastSpeed,
+      lastFirstTokenMs: this.lastFirstTokenMs,
+      lastDurationMs: this.lastDurationMs,
+      activeTurn: this.activeTurn,
+      activePhase: this.activePhase,
+      runningTools: [...this.runningTools.entries()],
+      toolHistory: this.toolHistory,
+      lastToolKind: this.lastToolKind,
+      lastToolName: this.lastToolName,
+      quota: this.quota,
+      quotaSamples: [...this.quotaSamples.entries()],
+      responses: [...this.responses.entries()],
+      legacyTotals: this.legacyTotals,
+      dailyLegacy: [...this.dailyLegacy.entries()],
+      dailyLegacyModels: [...this.dailyLegacyModels.entries()],
+      legacyRequestCount: this.legacyRequestCount,
+      legacyDailyRequests: [...this.legacyDailyRequests.entries()],
+      legacyDailyModelRequests: [...this.legacyDailyModelRequests.entries()],
+      legacyHourly: [...this.legacyHourly.entries()],
+      legacyModelStats: [...this.legacyModelStats.entries()],
+      legacyNightRequests: this.legacyNightRequests,
+      legacyPeakSpeed: this.legacyPeakSpeed,
+      prevLegacyTotal: this.prevLegacyTotal,
+      turnSeq: this.turnSeq,
+      pendingLegacySteps: this.pendingLegacySteps.map(it => ({
+        usage: it.usage,
+        aggUsage: it.aggUsage || it.usage,
+        day: it.day || null,
+        model: it.model || 'Codex',
+        hour: Number.isInteger(it.hour) ? it.hour : -1,
+        stepCostUsd: Number(it.stepCostUsd || 0),
+        durationMs: it.durationMs ?? null,
+        firstTokenMs: it.firstTokenMs ?? null,
+        speed: Number(it.speed || 0),
+        costUsd: it.costUsd,
+        cacheSavedUsd: it.cacheSavedUsd,
+        effSpeed: it.effSpeed,
+        turnSeq: it.turnSeq,
+        finalized: Boolean(it.finalized),
+        tsMs: Number.isFinite(it.tsMs) ? it.tsMs : null,
+        responseId: it.responseId || null,
+        thIdx: it.turnHistoryItem ? this.turnHistory.lastIndexOf(it.turnHistoryItem) : -1,
+        inCurrentTurn: Boolean(this.currentTurnAgg && (!it.turnAggRef || it.turnAggRef === this.currentTurnAgg))
+      })),
+      turnHistory: this.turnHistory,
+      completedTurns: this.completedTurns,
+      completedTurnCount: this.completedTurnCount,
+      currentTurnAgg: this.currentTurnAgg,
+      turnStartAt: this.turnStartAt,
+      turnFirstTokenAt: this.turnFirstTokenAt,
+      turnTtftRecorded: this.turnTtftRecorded,
+      lastGenAnchorAt: this.lastGenAnchorAt,
+      turnTools: this.turnTools,
+      waitingForInput: this.waitingForInput,
+      lastErrorAt: this.lastErrorAt,
+      completedAt: this.completedAt
+    };
+  }
+
+  hydrateCache(rec) {
+    try {
+      if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return false;
+      if (!Number.isFinite(rec.offset) || rec.offset <= 0) return false;
+      const isStr = k => typeof k === 'string' && k.length > 0;
+      const isHourKey = k => { const n = Number(k); return Number.isInteger(n) && n >= 0 && n <= 23; };
+      const runningTools = safeEntriesMap(rec.runningTools, v => v && typeof v === 'object' && !Array.isArray(v) && typeof v.name === 'string', isStr);
+      const responses = safeEntriesMap(rec.responses, v => v && typeof v === 'object' && !Array.isArray(v) && isValidUsageObj(v.usage) && typeof v.model === 'string', isStr);
+      const dailyLegacy = safeEntriesMap(rec.dailyLegacy, isValidUsageObj, isStr);
+      const dailyLegacyModels = safeEntriesMap(rec.dailyLegacyModels, isValidUsageObj, k => isStr(k) && k.includes('\u001f'));
+      const legacyDailyRequests = safeEntriesMap(rec.legacyDailyRequests, v => Number.isFinite(v) && v >= 0, isStr);
+      const legacyDailyModelRequests = safeEntriesMap(rec.legacyDailyModelRequests, v => Number.isFinite(v) && v >= 0, k => isStr(k) && k.includes('\u001f'));
+      const legacyHourly = safeEntriesMap(rec.legacyHourly, v => v && typeof v === 'object' && !Array.isArray(v) && Number.isFinite(v.tokens) && Number.isFinite(v.requests), isHourKey);
+      const legacyModelStats = safeEntriesMap(rec.legacyModelStats, v => v && typeof v === 'object' && !Array.isArray(v) && Number.isFinite(v.requests) && (v.ttfts == null || (Array.isArray(v.ttfts) && v.ttfts.every(x => Number.isFinite(x)))), isStr);
+      const quotaSamples = safeEntriesMap(rec.quotaSamples, v => v && typeof v === 'object' && !Array.isArray(v) && Number.isFinite(v.percent), isStr);
+      if (!runningTools || !responses || !dailyLegacy || !dailyLegacyModels
+        || !legacyDailyRequests || !legacyDailyModelRequests || !legacyHourly || !legacyModelStats || !quotaSamples) {
+        return false;
+      }
+      if (rec.legacyTotals != null && !isValidUsageObj(rec.legacyTotals)) return false;
+      if (rec.totals != null && !isValidUsageObj(rec.totals)) return false;
+      if (rec.contextBreakdown != null && (typeof rec.contextBreakdown !== 'object' || Array.isArray(rec.contextBreakdown))) return false;
+      if (rec.quota != null && (typeof rec.quota !== 'object' || Array.isArray(rec.quota) || !Array.isArray(rec.quota.windows))) return false;
+      if (rec.toolHistory != null) {
+        if (!Array.isArray(rec.toolHistory) || !rec.toolHistory.every(x => x && typeof x === 'object' && !Array.isArray(x) && typeof x.name === 'string')) return false;
+      }
+      if (rec.turnTools != null) {
+        if (!Array.isArray(rec.turnTools) || !rec.turnTools.every(x => x && typeof x === 'object' && !Array.isArray(x) && typeof x.label === 'string' && typeof x.status === 'string')) return false;
+      }
+      if (rec.turnHistory != null) {
+        if (!Array.isArray(rec.turnHistory) || !rec.turnHistory.every(x => x && typeof x === 'object' && !Array.isArray(x) && Number.isFinite(x.tokens))) return false;
+      }
+      if (rec.completedTurns != null) {
+        if (!Array.isArray(rec.completedTurns) || !rec.completedTurns.every(x => x && typeof x === 'object' && !Array.isArray(x) && Number.isFinite(x.tokens))) return false;
+      }
+      if (rec.currentTurnAgg != null) {
+        if (typeof rec.currentTurnAgg !== 'object' || Array.isArray(rec.currentTurnAgg) || !isValidUsageObj(rec.currentTurnAgg.usage) || !Number.isFinite(rec.currentTurnAgg.steps)) return false;
+      }
+      if (rec.pendingLegacySteps != null) {
+        if (!Array.isArray(rec.pendingLegacySteps) || !rec.pendingLegacySteps.every(x => x && typeof x === 'object' && !Array.isArray(x) && isValidUsageObj(x.usage))) return false;
+      }
+      const isLegacyFile = responses.size === 0 && (dailyLegacy.size > 0 || (Array.isArray(rec.turnHistory) && rec.turnHistory.length > 0));
+      if (isLegacyFile && (!Number.isFinite(rec.legacyRequestCount) || Number(rec.schema || 0) < SESSION_CACHE_VERSION)) {
+        return false;
+      }
+      if (responses.size === 0 && rec.activeTurn && rec.currentTurnAgg && rec.currentTurnAgg.steps > 0 && !Array.isArray(rec.pendingLegacySteps)) {
+        return false;
+      }
+      this.reset();
+      this.offset = rec.offset;
+      this.mtimeMs = Number(rec.mtimeMs || 0);
+      this.size = Number(rec.size || rec.offset);
+      this.ino = Number(rec.ino || 0);
+      this.birthtimeMs = Number(rec.birthtimeMs || 0);
+      this.headSig = typeof rec.headSig === 'string' ? rec.headSig : '';
+      this.headSigLen = Number.isInteger(rec.headSigLen) && rec.headSigLen > 0
+        ? rec.headSigLen
+        : (this.headSig ? Buffer.from(this.headSig, 'base64').length : 0);
+      this.primaryMetaSeen = Boolean(rec.primaryMetaSeen);
+      this.threadId = rec.threadId || null;
+      this.parentThreadId = rec.parentThreadId || null;
+      this.isSubagent = Boolean(rec.isSubagent);
+      this.agentNickname = String(rec.agentNickname || '');
+      this.agentRole = String(rec.agentRole || '');
+      this.agentPath = String(rec.agentPath || '');
+      this.depth = Number(rec.depth || 0);
+      this.startedAt = Number(rec.startedAt || 0);
+      this.title = String(rec.title || '');
+      this.cwd = String(rec.cwd || '');
+      this.folderName = String(rec.folderName || '');
+      this.model = rec.model || null;
+      this.updatedAt = Number(rec.updatedAt || 0);
+      this.totals = rec.totals ? { ...emptyUsage(), ...rec.totals } : emptyUsage();
+      this.contextUsed = Number(rec.contextUsed || 0);
+      this.contextWindow = Number(rec.contextWindow || 258400);
+      this.contextBreakdown = rec.contextBreakdown || null;
+      this.compactions = Number(rec.compactions || 0);
+      this.cacheHitRate = Number(rec.cacheHitRate || 0);
+      this.hasCacheSample = Boolean(rec.hasCacheSample || (this.totals.input_tokens > 0 && Array.isArray(rec.turnHistory) && rec.turnHistory.length > 0));
+      this.lastSpeed = Number(rec.lastSpeed || 0);
+      this.lastFirstTokenMs = rec.lastFirstTokenMs ?? null;
+      this.lastDurationMs = rec.lastDurationMs ?? null;
+      this.activeTurn = Boolean(rec.activeTurn);
+      this.activePhase = String(rec.activePhase || 'idle');
+      this.runningTools = runningTools;
+      this.toolHistory = Array.isArray(rec.toolHistory) ? rec.toolHistory : [];
+      this.lastToolKind = rec.lastToolKind || null;
+      this.lastToolName = rec.lastToolName || null;
+      this.quota = rec.quota || null;
+      this.quotaSamples = quotaSamples;
+      this.responses = responses;
+      this.legacyTotals = rec.legacyTotals ? { ...emptyUsage(), ...rec.legacyTotals } : (responses.size === 0 ? { ...this.totals } : emptyUsage());
+      this.dailyLegacy = dailyLegacy;
+      this.dailyLegacyModels = dailyLegacyModels;
+      this.legacyRequestCount = Number(rec.legacyRequestCount || 0);
+      this.legacyDailyRequests = legacyDailyRequests;
+      this.legacyDailyModelRequests = legacyDailyModelRequests;
+      this.legacyHourly = legacyHourly;
+      this.legacyModelStats = legacyModelStats;
+      this.legacyNightRequests = Number(rec.legacyNightRequests || 0);
+      this.legacyPeakSpeed = Number(rec.legacyPeakSpeed || 0);
+      this.prevLegacyTotal = rec.prevLegacyTotal || null;
+      this.turnSeq = Number.isInteger(rec.turnSeq) && rec.turnSeq >= 0 ? rec.turnSeq : 0;
+      this.turnHistory = Array.isArray(rec.turnHistory) ? rec.turnHistory : [];
+      this.completedTurns = Array.isArray(rec.completedTurns) ? rec.completedTurns : [];
+      this.completedTurnCount = Number.isInteger(rec.completedTurnCount) && rec.completedTurnCount >= this.completedTurns.length
+        ? rec.completedTurnCount
+        : this.completedTurns.length;
+      this.currentTurnAgg = rec.currentTurnAgg || null;
+      this.pendingLegacySteps = Array.isArray(rec.pendingLegacySteps)
+        ? rec.pendingLegacySteps.map(it => ({
+            usage: { ...emptyUsage(), ...it.usage },
+            aggUsage: it.aggUsage && isValidUsageObj(it.aggUsage) ? { ...emptyUsage(), ...it.aggUsage } : { ...emptyUsage(), ...it.usage },
+            day: typeof it.day === 'string' ? it.day : null,
+            model: typeof it.model === 'string' && it.model ? it.model : 'Codex',
+            hour: Number.isInteger(it.hour) ? it.hour : -1,
+            stepCostUsd: Number(it.stepCostUsd || 0),
+            durationMs: it.durationMs ?? null,
+            firstTokenMs: it.firstTokenMs ?? null,
+            speed: Number(it.speed || 0),
+            costUsd: Number(it.costUsd || 0),
+            cacheSavedUsd: Number(it.cacheSavedUsd || 0),
+            effSpeed: Number(it.effSpeed || 0),
+            turnSeq: Number.isInteger(it.turnSeq) ? it.turnSeq : this.turnSeq,
+            finalized: Boolean(it.finalized),
+            tsMs: Number.isFinite(it.tsMs) ? it.tsMs : null,
+            responseId: typeof it.responseId === 'string' && it.responseId ? it.responseId : null,
+            turnHistoryItem: (Number.isInteger(it.thIdx) && it.thIdx >= 0 && it.thIdx < this.turnHistory.length) ? this.turnHistory[it.thIdx] : null,
+            turnAggRef: (!it.finalized && it.inCurrentTurn && this.currentTurnAgg) ? this.currentTurnAgg : null
+          }))
+        : [];
+      this.turnStartAt = Number(rec.turnStartAt || 0);
+      this.turnFirstTokenAt = Number(rec.turnFirstTokenAt || 0);
+      this.turnTtftRecorded = Boolean(rec.turnTtftRecorded);
+      this.lastGenAnchorAt = Number(rec.lastGenAnchorAt || 0);
+      this.turnTools = Array.isArray(rec.turnTools) ? rec.turnTools : [];
+      this.waitingForInput = Boolean(rec.waitingForInput);
+      this.lastErrorAt = Number(rec.lastErrorAt || 0);
+      this.completedAt = Number(rec.completedAt || 0);
+      return true;
+    } catch {
+      this.reset();
+      return false;
+    }
+  }
+}
+
+async function discoverJsonl(roots, maxFiles = 2048) {
+  const allFiles = [];
+  const queue = [...roots];
+  while (queue.length) {
+    const dir = queue.shift();
+    let entries;
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) queue.push(full);
+      else if (e.isFile() && e.name.endsWith('.jsonl')) {
+        allFiles.push(full);
+      }
+    }
+  }
+  if (allFiles.length <= maxFiles) return allFiles;
+  // Sort newest-first BEFORE applying maxFiles cap so latest sessions are never dropped by directory order
+  const withMtime = [];
+  const BATCH = 64;
+  for (let i = 0; i < allFiles.length; i += BATCH) {
+    const slice = allFiles.slice(i, i + BATCH);
+    const stats = await Promise.all(slice.map(async f => {
+      try { const st = await fsp.stat(f); return { f, m: st.mtimeMs || 0 }; }
+      catch { return { f, m: 0 }; }
+    }));
+    for (const item of stats) withMtime.push(item);
+  }
+  withMtime.sort((a, b) => (b.m - a.m) || a.f.localeCompare(b.f));
+  return withMtime.slice(0, maxFiles).map(x => x.f);
+}
+
+async function findCodexExe() {
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, 'codex.exe');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  if (process.platform !== 'win32') return null;
+  try {
+    const { stdout } = await promisify(execFile)(
+      path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ['-NoProfile', '-NonInteractive', '-Command', 'Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1 -ExpandProperty InstallLocation'],
+      { windowsHide: true, timeout: 5000, maxBuffer: 8192 }
+    );
+    const loc = stdout.trim();
+    const exe = path.join(loc, 'app', 'resources', 'codex.exe');
+    return loc && fs.existsSync(exe) ? exe : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readOfficialQuota(timeoutMs = 15000) {
+  const exe = await findCodexExe();
+  if (!exe) return null;
+  return new Promise(resolve => {
+    let settled = false;
+    const child = spawn(exe, ['app-server'], { cwd: os.homedir(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const timer = setTimeout(() => done(null), timeoutMs);
+    function done(result) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rl.close();
+      try { child.stdin.destroy(); child.kill(); } catch {}
+      resolve(result);
+    }
+    const send = obj => { try { child.stdin.write(JSON.stringify(obj) + '\n'); } catch { done(null); } };
+    child.once('error', () => done(null));
+    child.once('close', () => done(null));
+    child.once('spawn', () => send({
+      id: 0, method: 'initialize',
+      params: { clientInfo: { name: 'codex_pulse', title: 'Codex Pulse', version: '0.5.0' } }
+    }));
+    rl.on('line', line => {
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if (msg?.id === 0) {
+        if (!msg.result) { done(null); return; }
+        send({ method: 'initialized', params: {} });
+        send({ id: 1, method: 'account/rateLimits/read' });
+      } else if (msg?.id === 1) {
+        const res = msg.result;
+        const single = res?.rateLimits;
+        const bucket = res?.rateLimitsByLimitId?.codex ?? (single?.limitId == null || single.limitId === 'codex' ? single : null);
+        if (!bucket) { done(null); return; }
+        const nowMs = Date.now();
+        const rawRc = res?.rateLimitResetCredits;
+        const availRc = Array.isArray(rawRc?.credits)
+          ? rawRc.credits
+              .filter(c => c && (!c.status || String(c.status).toLowerCase() === 'available'))
+              .map(c => ({
+                id: String(c.id || '').slice(0, 80),
+                title: String(c.title || 'Full reset').slice(0, 48),
+                description: String(c.description || '').slice(0, 140),
+                resetType: String(c.resetType || 'codexRateLimits').slice(0, 48),
+                grantedAt: normalizeEpochMs(c.grantedAt),
+                expiresAt: normalizeEpochMs(c.expiresAt)
+              }))
+              .filter(c => !c.expiresAt || c.expiresAt > nowMs)
+          : [];
+        const rcCount = Math.max(availRc.length, Number.isFinite(Number(rawRc?.availableCount)) ? Math.max(0, Number(rawRc.availableCount)) : 0);
+        const resetCredits = rcCount > 0 ? { availableCount: rcCount, credits: availRc } : null;
+
+        const extraPools = [];
+        if (res?.rateLimitsByLimitId && typeof res.rateLimitsByLimitId === 'object') {
+          for (const [lid, b] of Object.entries(res.rateLimitsByLimitId)) {
+            if (!b || lid === 'codex') continue;
+            const norm = normalizeQuotaWindows([b.primary, b.secondary], b.planType || bucket.planType, nowMs, 'official', null, nowMs);
+            if (norm && norm.windows.length) {
+              extraPools.push({
+                limitId: String(lid).slice(0, 48),
+                limitName: String(b.limitName || b.normalModelSlug || lid).slice(0, 48),
+                windows: norm.windows,
+                _rawSamples: norm._rawSamples
+              });
+            }
+          }
+        }
+        const rawCred = bucket.credits;
+        const credits = (rawCred && (rawCred.hasCredits || rawCred.unlimited || Number(rawCred.balance || 0) > 0))
+          ? { hasCredits: Boolean(rawCred.hasCredits), unlimited: Boolean(rawCred.unlimited), balance: String(rawCred.balance ?? '0').slice(0, 32) }
+          : null;
+        done(normalizeQuotaWindows([bucket.primary, bucket.secondary], bucket.planType, nowMs, 'official', { resetCredits, extraPools, credits }, nowMs));
+      }
+    });
+  });
+}
+
+class CodexIpcWatcher extends EventEmitter {
+  constructor(endpoint = '\\\\.\\pipe\\codex-ipc') {
+    super();
+    this.endpoint = endpoint;
+    this.socket = null;
+    this.stopped = false;
+    this.routes = new Map();
+    this.selectedThreadId = null;
+    this.retryTimer = null;
+  }
+  start() {
+    if (this.stopped || this.socket) return;
+    const socket = this.socket = net.createConnection(this.endpoint);
+    let buf = Buffer.alloc(0);
+    const send = obj => {
+      if (!socket.writable || socket.destroyed) return;
+      const body = Buffer.from(JSON.stringify(obj), 'utf8');
+      const hdr = Buffer.alloc(4);
+      hdr.writeUInt32LE(body.length, 0);
+      socket.write(Buffer.concat([hdr, body]));
+    };
+    socket.on('connect', () => {
+      send({ type: 'request', requestId: randomUUID(), sourceClientId: 'initializing-client', version: 0, method: 'initialize', params: { clientType: 'codex-pulse' } });
+    });
+    socket.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4) {
+        const len = buf.readUInt32LE(0);
+        if (len === 0 || len > 16 * 1024 * 1024) { socket.destroy(); return; }
+        if (buf.length < 4 + len) break;
+        const raw = buf.subarray(4, 4 + len);
+        buf = buf.subarray(4 + len);
+        let msg;
+        try { msg = JSON.parse(raw.toString('utf8')); } catch { continue; }
+        if (msg?.type === 'client-discovery-request' && typeof msg.requestId === 'string') {
+          send({ type: 'client-discovery-response', requestId: msg.requestId, response: { canHandle: false } });
+        } else if (msg?.type === 'broadcast' && msg.method === 'thread-stream-following-changed' && msg.params) {
+          const p = msg.params;
+          if (UUID_RE.test(p.conversationId || '') && typeof p.following === 'boolean') {
+            const key = `${msg.sourceClientId || ''}:${p.hostId || ''}:${p.conversationId}`;
+            if (p.following) this.routes.set(key, p.conversationId);
+            else this.routes.delete(key);
+            const ids = [...new Set(this.routes.values())];
+            this.selectedThreadId = ids.length === 1 ? ids[0] : (ids.at(-1) || null);
+            this.emit('thread', this.selectedThreadId);
+          }
+        }
+      }
+    });
+    socket.on('error', () => {});
+    socket.on('close', () => {
+      this.socket = null;
+      this.routes.clear();
+      if (!this.stopped) this.retryTimer = setTimeout(() => this.start(), 3000);
+    });
+  }
+  stop() {
+    this.stopped = true;
+    clearTimeout(this.retryTimer);
+    try { this.socket?.destroy(); } catch {}
+  }
+}
+
+async function readLatestDesktopRouteThread() {
+  const local = process.env.LOCALAPPDATA;
+  if (!local) return null;
+  const roots = [path.join(local, 'Codex', 'Logs'), path.join(local, 'OpenAI', 'Codex', 'Logs')];
+  try {
+    const pkgs = path.join(local, 'Packages');
+    if (fs.existsSync(pkgs)) {
+      for (const d of fs.readdirSync(pkgs, { withFileTypes: true })) {
+        if (d.isDirectory() && /^OpenAI\.Codex_/i.test(d.name)) {
+          roots.push(path.join(pkgs, d.name, 'LocalCache', 'Local', 'Codex', 'Logs'));
+        }
+      }
+    }
+  } catch {}
+  let latest = null;
+  const now = new Date();
+  for (const root of roots) {
+    for (let offset = 0; offset < 2; offset++) {
+      const dt = new Date(now); dt.setDate(dt.getDate() - offset);
+      const dir = path.join(root, String(dt.getFullYear()), String(dt.getMonth() + 1).padStart(2, '0'), String(dt.getDate()).padStart(2, '0'));
+      let items;
+      try { items = await fsp.readdir(dir, { withFileTypes: true }); } catch { continue; }
+      for (const item of items) {
+        if (!item.isFile() || !item.name.endsWith('.log')) continue;
+        const full = path.join(dir, item.name);
+        let h;
+        try {
+          h = await fsp.open(full, 'r');
+          const st = await h.stat();
+          const len = Math.min(st.size, 256 * 1024);
+          if (!len) continue;
+          const buf = Buffer.alloc(len);
+          await h.read(buf, 0, len, st.size - len);
+          const lines = buf.toString('utf8').split('\n');
+          for (let i = lines.length - 1; i >= 0; i--) {
+            const line = lines[i];
+            if (!line.includes('IAB_LIFECYCLE received browser sidebar owner sync')) continue;
+            const route = /(?:^|\s)ownerRoutePath=(\S+)/.exec(line)?.[1];
+            const id = /^\/local\/([^/?#]+)(?:[/?#]|$)/.exec(route || '')?.[1];
+            const t = Date.parse(line.slice(0, 24));
+            if (UUID_RE.test(id || '') && Number.isFinite(t) && (!latest || t > latest.time)) {
+              latest = { threadId: id, time: t };
+            }
+            break;
+          }
+        } catch {}
+        finally { await h?.close(); }
+      }
+    }
+  }
+  return latest?.threadId || null;
+}
+
+const execFileAsync = promisify(execFile);
+
+function parsePorcelainZ(st) {
+  const files = [];
+  const tokens = String(st || '').split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const raw = tokens[i];
+    if (!raw || raw.length < 4) continue;
+    const code = raw.slice(0, 2);
+    const rel = raw.slice(3).replace(/\\/g, '/');
+    const isRenameOrCopy = code[0] === 'R' || code[1] === 'R' || code[0] === 'C' || code[1] === 'C';
+    if (isRenameOrCopy && i + 1 < tokens.length) i += 1;
+    if (!rel) continue;
+    const status = code === '??' ? '?'
+      : code.includes('A') ? 'A'
+      : code.includes('D') ? 'D'
+      : isRenameOrCopy ? 'R'
+      : 'M';
+    files.push({ status, path: rel });
+  }
+  return files;
+}
+
+function parseNumstatZ(out, statMap = new Map()) {
+  const tokens = String(out || '').split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    const parts = tok.split('\t');
+    if (parts.length < 3) continue;
+    const add = parts[0] === '-' ? 0 : (Number(parts[0]) || 0);
+    const del = parts[1] === '-' ? 0 : (Number(parts[1]) || 0);
+    let p = parts.slice(2).join('\t');
+    if (!p && i + 2 < tokens.length) {
+      // Rename/copy format in git diff --numstat -z: "add\tdel\t\0old\0new\0"
+      p = tokens[i + 2];
+      i += 2;
+    }
+    p = String(p || '').replace(/\\/g, '/');
+    if (!p) continue;
+    const prev = statMap.get(p) || { add: 0, del: 0 };
+    statMap.set(p, { add: prev.add + add, del: prev.del + del });
+  }
+  return statMap;
+}
+
+function canonicalRepoKey(cwd) {
+  if (!cwd || typeof cwd !== 'string') return '';
+  let resolved = '';
+  try { resolved = fs.realpathSync(cwd); } catch {
+    try { resolved = path.resolve(cwd); } catch { resolved = cwd; }
+  }
+  return String(resolved).replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+function gitStatusSig(info) {
+  if (!info) return '';
+  const files = Array.isArray(info.changedFiles)
+    ? info.changedFiles.map(f => `${f.status || ''}:${f.path || ''}`).join('|')
+    : '';
+  return `${info.ok === false ? '0' : '1'}:${info.stale ? 'S' : 'F'}:${info.branch || ''}:${info.dirtyCount || 0}:${files}`;
+}
+
+async function resolveGitBranchAsync(cwd, execOpts, execFn = execFileAsync) {
+  let firstErr = '';
+  try {
+    const brRes = await execFn('git', ['rev-parse', '--abbrev-ref', 'HEAD'], execOpts);
+    const br = String(brRes?.stdout || '').trim();
+    if (br) return { ok: true, branch: br, unborn: false };
+  } catch (err) {
+    firstErr = String(err?.code || err?.message || 'git-rev-parse-failed').slice(0, 64);
+    if (err && (err.killed || err.code === 'ETIMEDOUT' || /timed?\s*out/i.test(String(err.message || '')))) {
+      return { ok: false, branch: null, unborn: false, error: firstErr };
+    }
+  }
+  try {
+    const wtRes = await execFn('git', ['rev-parse', '--is-inside-work-tree'], execOpts);
+    if (String(wtRes?.stdout || '').trim() !== 'true') {
+      return { ok: false, branch: null, unborn: false, error: firstErr || 'not-git-repo' };
+    }
+    const symRes = await execFn('git', ['symbolic-ref', '--short', 'HEAD'], execOpts);
+    const sym = String(symRes?.stdout || '').trim();
+    if (!sym || sym === 'HEAD') {
+      return { ok: false, branch: null, unborn: false, error: firstErr || 'unborn-branch-unresolved' };
+    }
+    return { ok: true, branch: sym, unborn: true };
+  } catch (err) {
+    return { ok: false, branch: null, unborn: false, error: String(err?.code || err?.message || firstErr || 'not-git-repo').slice(0, 64) };
+  }
+}
+
+function readGitStatusAsync(cwd, cacheMap, inFlightMap = null, execFn = execFileAsync) {
+  if (!cwd || typeof cwd !== 'string' || !fs.existsSync(cwd)) return Promise.resolve(null);
+  const key = canonicalRepoKey(cwd);
+  const now = Date.now();
+  const hit = cacheMap?.get(key);
+  if (hit && hit.ok && now - hit.at < 10000) return Promise.resolve(hit.info);
+  if (hit && !hit.ok && hit.retryAfter && now < hit.retryAfter) return Promise.resolve(hit.info);
+  if (inFlightMap && inFlightMap.has(key)) return inFlightMap.get(key);
+  const task = (async () => {
+    const execOpts = { cwd, encoding: 'utf8', windowsHide: true, timeout: 3000, maxBuffer: 8 * 1024 * 1024 };
+    let info = null;
+    let errCode = '';
+    try {
+      const brInfo = await resolveGitBranchAsync(cwd, execOpts, execFn);
+      if (brInfo.ok && brInfo.branch) {
+        const stRes = await execFn('git', ['status', '--porcelain', '-z'], execOpts);
+        const parsed = parsePorcelainZ(stRes?.stdout || '');
+        info = {
+          ok: true,
+          stale: false,
+          unborn: Boolean(brInfo.unborn),
+          cwd: key,
+          folderName: path.basename(cwd) || 'workspace',
+          branch: brInfo.branch,
+          dirtyCount: parsed.length,
+          changedFiles: parsed.slice(0, 20)
+        };
+      } else {
+        errCode = brInfo.error || 'not-git-repo';
+      }
+    } catch (err) {
+      errCode = String(err?.code || err?.message || 'git-status-failed').slice(0, 64);
+    }
+    if (info) {
+      cacheMap?.set(key, { at: Date.now(), ok: true, info });
+      return info;
+    }
+    const prevValid = hit?.lastValid || (hit?.ok ? hit.info : null);
+    const failedInfo = prevValid
+      ? { ...prevValid, ok: false, stale: true, error: errCode || 'git-status-failed' }
+      : { ok: false, stale: false, cwd: key, folderName: path.basename(cwd) || 'workspace', branch: null, dirtyCount: 0, changedFiles: [], error: errCode || 'git-status-failed' };
+    cacheMap?.set(key, { at: hit?.at || 0, ok: false, retryAfter: Date.now() + 2000, lastValid: prevValid, info: failedInfo });
+    return failedInfo;
+  })();
+  if (inFlightMap) {
+    inFlightMap.set(key, task);
+    task.finally(() => { if (inFlightMap.get(key) === task) inFlightMap.delete(key); });
+  }
+  return task;
+}
+
+function readGitStatusCached(cwd, cacheMap, inFlightMap = null, onUpdated = null, execFn = execFileAsync) {
+  if (!cwd || typeof cwd !== 'string' || !fs.existsSync(cwd)) return null;
+  const key = canonicalRepoKey(cwd);
+  const now = Date.now();
+  const hit = cacheMap?.get(key);
+  if (hit && hit.ok && now - hit.at < 10000) return hit.info;
+  if (hit && !hit.ok && hit.retryAfter && now < hit.retryAfter) return hit.info;
+  const prevSig = gitStatusSig(hit?.info);
+  void readGitStatusAsync(cwd, cacheMap, inFlightMap, execFn).then(next => {
+    if (!onUpdated || !next) return;
+    if (gitStatusSig(next) !== prevSig) onUpdated(next);
+  }).catch(() => {});
+  return hit?.info || { ok: false, stale: false, cwd: key, folderName: path.basename(cwd) || 'workspace', branch: null, dirtyCount: 0, changedFiles: [] };
+}
+
+function readGitDiffStatAsync(cwd, cacheMap, inFlightMap = null, execFn = execFileAsync) {
+  const empty = { ok: false, stale: false, cwd: '', folderName: '', branch: null, clean: false, files: [], totalAdd: 0, totalDel: 0, summaryText: '' };
+  if (!cwd || typeof cwd !== 'string' || !fs.existsSync(cwd)) return Promise.resolve(empty);
+  const key = canonicalRepoKey(cwd);
+  const now = Date.now();
+  const hit = cacheMap?.get(key);
+  if (hit && hit.ok && now - hit.at < 5000) return Promise.resolve(hit.info);
+  if (hit && !hit.ok && hit.retryAfter && now < hit.retryAfter) return Promise.resolve(hit.info);
+  if (inFlightMap && inFlightMap.has(key)) return inFlightMap.get(key);
+  const task = (async () => {
+    const folderName = path.basename(cwd) || 'workspace';
+    let result = null;
+    let errCode = '';
+    try {
+      const execOpts = { cwd, encoding: 'utf8', windowsHide: true, timeout: 3000, maxBuffer: 8 * 1024 * 1024 };
+      const brInfo = await resolveGitBranchAsync(cwd, execOpts, execFn);
+      if (brInfo.ok && brInfo.branch) {
+        const branch = brInfo.branch;
+        const stRes = await execFn('git', ['status', '--porcelain', '-z'], execOpts);
+        const statusFiles = parsePorcelainZ(stRes?.stdout || '');
+        const statMap = new Map();
+        if (!brInfo.unborn) {
+          const nsHead = await execFn('git', ['diff', '--numstat', '-z', 'HEAD'], execOpts);
+          parseNumstatZ(nsHead?.stdout || '', statMap);
+        } else {
+          const nsWork = await execFn('git', ['diff', '--numstat', '-z'], execOpts);
+          parseNumstatZ(nsWork?.stdout || '', statMap);
+          const nsIdx = await execFn('git', ['diff', '--cached', '--numstat', '-z'], execOpts);
+          parseNumstatZ(nsIdx?.stdout || '', statMap);
+        }
+        const files = statusFiles.slice(0, 32).map(f => {
+          const ns = statMap.get(f.path) || { add: 0, del: 0 };
+          return { status: f.status, path: f.path, add: ns.add, del: ns.del };
+        });
+        let totalAdd = 0, totalDel = 0;
+        for (const ns of statMap.values()) {
+          totalAdd += ns.add;
+          totalDel += ns.del;
+        }
+        const summaryText = files.length
+          ? files.map(f => `- [${f.status}] ${f.path}${f.add || f.del ? ` (+${f.add} / -${f.del})` : ''}`).join('\n')
+          : '';
+        result = { ok: true, stale: false, unborn: Boolean(brInfo.unborn), cwd: key, folderName, branch, clean: statusFiles.length === 0, dirtyCount: statusFiles.length, files, totalAdd, totalDel, summaryText };
+      } else {
+        errCode = brInfo.error || 'not-git-repo';
+      }
+    } catch (err) {
+      errCode = String(err?.code || err?.message || 'git-diff-failed').slice(0, 64);
+    }
+    if (result) {
+      cacheMap?.set(key, { at: Date.now(), ok: true, info: result });
+      return result;
+    }
+    const prevValid = hit?.lastValid || (hit?.ok ? hit.info : null);
+    const failedInfo = prevValid
+      ? { ...prevValid, ok: false, stale: true, error: errCode || 'git-diff-failed' }
+      : { ok: false, stale: false, cwd: key, folderName, branch: null, clean: false, files: [], totalAdd: 0, totalDel: 0, summaryText: '', error: errCode || 'git-diff-failed' };
+    cacheMap?.set(key, { at: hit?.at || 0, ok: false, retryAfter: Date.now() + 1500, lastValid: prevValid, info: failedInfo });
+    return failedInfo;
+  })();
+  if (inFlightMap) {
+    inFlightMap.set(key, task);
+    task.finally(() => { if (inFlightMap.get(key) === task) inFlightMap.delete(key); });
+  }
+  return task;
+}
+
+function readGitDiffStatCached(cwd, cacheMap, inFlightMap = null, execFn = execFileAsync) {
+  if (!cwd || typeof cwd !== 'string' || !fs.existsSync(cwd)) {
+    return { ok: false, stale: false, cwd: '', folderName: '', branch: null, clean: false, files: [], totalAdd: 0, totalDel: 0, summaryText: '' };
+  }
+  const key = canonicalRepoKey(cwd);
+  const now = Date.now();
+  const hit = cacheMap?.get(key);
+  if (hit && hit.ok && now - hit.at < 5000) return hit.info;
+  if (hit && !hit.ok && hit.retryAfter && now < hit.retryAfter) return hit.info;
+  void readGitDiffStatAsync(cwd, cacheMap, inFlightMap, execFn).catch(() => {});
+  return hit?.info || { ok: false, stale: false, cwd: key, folderName: path.basename(cwd) || 'workspace', branch: null, clean: false, files: [], totalAdd: 0, totalDel: 0, summaryText: '' };
+}
+
+async function readGitFileDiffAsync(cwd, rawRelPath, execFn = execFileAsync) {
+  const emptyRes = (err, p = '', repo = '') => ({
+    ok: false, cwd: repo, path: p, branch: null, status: 'M', binary: false,
+    truncated: false, totalLines: 0, add: 0, del: 0, diffText: '', error: err
+  });
+  if (!cwd || typeof cwd !== 'string' || !fs.existsSync(cwd)) return emptyRes('invalid-cwd');
+  let repoRoot = '';
+  try { repoRoot = fs.realpathSync(cwd); } catch { return emptyRes('invalid-cwd'); }
+  const repoKey = canonicalRepoKey(repoRoot);
+
+  let rel = String(rawRelPath || '').trim();
+  if (rel.includes(' -> ')) rel = rel.split(' -> ').pop().trim();
+  rel = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!rel || rel.length > 360 || path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel) || rel.split('/').some(seg => seg === '..' || seg === '')) {
+    return emptyRes('invalid-path', rel, repoKey);
+  }
+  const targetAbs = path.resolve(repoRoot, rel);
+  const rootPrefix = repoRoot.endsWith(path.sep) ? repoRoot : (repoRoot + path.sep);
+  if (targetAbs !== repoRoot && !targetAbs.startsWith(rootPrefix)) return emptyRes('path-escape', rel, repoKey);
+  try {
+    if (fs.existsSync(targetAbs)) {
+      const realTarget = fs.realpathSync(targetAbs);
+      if (realTarget !== repoRoot && !realTarget.startsWith(rootPrefix)) return emptyRes('symlink-escape', rel, repoKey);
+    } else {
+      let parent = path.dirname(targetAbs);
+      while (parent && !fs.existsSync(parent) && parent !== path.dirname(parent)) parent = path.dirname(parent);
+      if (parent && fs.existsSync(parent)) {
+        const realParent = fs.realpathSync(parent);
+        if (realParent !== repoRoot && !realParent.startsWith(rootPrefix)) return emptyRes('path-escape', rel, repoKey);
+      }
+    }
+  } catch {
+    return emptyRes('path-check-failed', rel, repoKey);
+  }
+
+  const execOpts = { cwd: repoRoot, encoding: 'utf8', windowsHide: true, timeout: 2500, maxBuffer: 2 * 1024 * 1024 };
+  const brInfo = await resolveGitBranchAsync(repoRoot, execOpts, execFn);
+  if (!brInfo.ok) return emptyRes('not-git-repo', rel, repoKey);
+  const branch = brInfo.branch || null;
+  let gitStatusFiles = null;
+  try {
+    const stOut = await execFn('git', ['status', '--porcelain', '-z', '-uall', '--', rel], execOpts);
+    gitStatusFiles = parsePorcelainZ(stOut.stdout);
+  } catch {
+    return emptyRes('git-status-failed', rel, repoKey);
+  }
+  const stMatch = gitStatusFiles.find(f => f.path === rel) || null;
+  const isUntracked = Boolean(stMatch && stMatch.status === '?');
+
+  let rawDiff = '';
+  let status = stMatch ? stMatch.status : 'M';
+  let hitMaxBuffer = false;
+  const runDiff = async args => {
+    try {
+      const r = await execFn('git', args, execOpts);
+      return String(r.stdout || '');
+    } catch (err) {
+      if (err && /maxBuffer/i.test(String(err.message || err.code || ''))) {
+        hitMaxBuffer = true;
+        return String(err.stdout || '');
+      }
+      return null;
+    }
+  };
+
+  let diffFailed = false;
+  if (!isUntracked) {
+    if (!brInfo.unborn) {
+      const dHead = await runDiff(['diff', 'HEAD', '--unified=3', '--no-color', '--no-ext-diff', '--', rel]);
+      if (dHead === null) diffFailed = true;
+      else rawDiff = dHead;
+    } else {
+      const dCached = await runDiff(['diff', '--cached', '--unified=3', '--no-color', '--no-ext-diff', '--', rel]);
+      const dWork = await runDiff(['diff', '--unified=3', '--no-color', '--no-ext-diff', '--', rel]);
+      if (dCached === null || dWork === null) diffFailed = true;
+      else rawDiff = [dCached, dWork].filter(Boolean).join('\n');
+    }
+  }
+  if (diffFailed) return emptyRes('git-diff-failed', rel, repoKey);
+
+  // Only read local file preview when Git explicitly confirms the file is untracked ('?')
+  if (!rawDiff.trim() && isUntracked && fs.existsSync(targetAbs)) {
+    try {
+      const st = fs.statSync(targetAbs);
+      if (st.isFile()) {
+        if (st.size > 512 * 1024) {
+          return { ok: true, cwd: repoKey, path: rel, branch, status: '?', binary: false, truncated: true, totalLines: 0, add: 0, del: 0, diffText: '', note: `文件体积过大 (${Math.round(st.size / 1024)} KiB)，跳过站内全文预览` };
+        }
+        const fd = fs.openSync(targetAbs, 'r');
+        const cap = Math.min(st.size, 24 * 1024);
+        const buf = Buffer.alloc(cap);
+        const readN = fs.readSync(fd, buf, 0, cap, 0);
+        fs.closeSync(fd);
+        const slice = buf.subarray(0, readN);
+        if (slice.includes(0)) {
+          return { ok: true, cwd: repoKey, path: rel, branch, status: '?', binary: true, truncated: false, totalLines: 0, add: 0, del: 0, diffText: '' };
+        }
+        const txtLines = slice.toString('utf8').split(/\r?\n/);
+        const maxNew = 200;
+        const shown = txtLines.slice(0, maxNew);
+        status = '?';
+        rawDiff = `@@ -0,0 +1,${shown.length} @@ 新建/未跟踪文件预览\n` + shown.map(l => '+' + l).join('\n');
+        if (txtLines.length > maxNew || st.size > cap) hitMaxBuffer = true;
+      }
+    } catch {
+      return emptyRes('untracked-read-failed', rel, repoKey);
+    }
+  }
+
+  if (/^Binary files .* differ$/m.test(rawDiff) || /^GIT binary patch$/m.test(rawDiff)) {
+    return { ok: true, cwd: repoKey, path: rel, branch, status, binary: true, truncated: false, totalLines: 0, add: 0, del: 0, diffText: '' };
+  }
+
+  const allLines = rawDiff ? rawDiff.split(/\r?\n/) : [];
+  let add = 0;
+  let del = 0;
+  for (const l of allLines) {
+    if (l.startsWith('+') && !l.startsWith('+++')) add += 1;
+    else if (l.startsWith('-') && !l.startsWith('---')) del += 1;
+  }
+  const MAX_LINES = 250;
+  const MAX_BYTES = 24 * 1024;
+  let truncated = hitMaxBuffer || allLines.length > MAX_LINES;
+  const outLines = [];
+  let bytes = 0;
+  for (let i = 0; i < Math.min(allLines.length, MAX_LINES); i++) {
+    const ln = allLines[i];
+    const b = Buffer.byteLength(ln, 'utf8') + 1;
+    if (bytes + b > MAX_BYTES) { truncated = true; break; }
+    outLines.push(ln);
+    bytes += b;
+  }
+  return {
+    ok: true,
+    cwd: repoKey,
+    path: rel,
+    branch,
+    status,
+    binary: false,
+    truncated,
+    totalLines: allLines.length,
+    add,
+    del,
+    diffText: outLines.join('\n')
+  };
+}
+
+function getDefaultExportDir() {
+  const docs = path.join(os.homedir(), 'Documents');
+  if (fs.existsSync(docs)) return path.join(docs, 'CodexPulse', 'exports');
+  const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(localApp, 'CodexPulse', 'exports');
+}
+
+function saveExportFileAtomic(cmd, baseDir = null) {
+  try {
+    if (!cmd || typeof cmd.content !== 'string') return { ok: false, error: 'empty-content' };
+    const bytes = Buffer.byteLength(cmd.content, 'utf8');
+    if (bytes <= 0 || bytes > 4 * 1024 * 1024) return { ok: false, error: 'size-out-of-range' };
+    const dir = path.resolve(baseDir || getDefaultExportDir());
+    fs.mkdirSync(dir, { recursive: true });
+    let rawName = String(cmd.fileName || '').trim();
+    rawName = path.basename(rawName).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\.+/, '');
+    const ext = /\.json$/i.test(rawName) ? '.json' : '.md';
+    let stem = rawName.replace(/\.(md|json)$/i, '').replace(/[\s._-]+$/g, '').slice(0, 72);
+    if (!stem) stem = `codex-export-${new Date().toISOString().slice(0, 10)}`;
+    const payload = Buffer.from(cmd.content, 'utf8');
+    let finalName = '';
+    let fullPath = '';
+    let fd = -1;
+    for (let seq = 1; seq <= 99; seq++) {
+      const candName = seq === 1 ? `${stem}${ext}` : `${stem}-${seq}${ext}`;
+      const candPath = path.join(dir, candName);
+      try {
+        fd = fs.openSync(candPath, 'wx');
+        finalName = candName;
+        fullPath = candPath;
+        break;
+      } catch (openErr) {
+        if (openErr && openErr.code === 'EEXIST') continue;
+        throw openErr;
+      }
+    }
+    if (fd < 0) return { ok: false, error: 'export-name-conflict' };
+    try {
+      let off = 0;
+      while (off < payload.length) {
+        off += fs.writeSync(fd, payload, off, payload.length - off);
+      }
+    } catch (writeErr) {
+      try { fs.closeSync(fd); } catch {}
+      try { fs.unlinkSync(fullPath); } catch {}
+      throw writeErr;
+    }
+    fs.closeSync(fd);
+    return {
+      ok: true,
+      path: fullPath,
+      fileName: finalName,
+      dir,
+      bytes,
+      kind: String(cmd.kind || 'export')
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.code || err?.message || 'write-failed').slice(0, 80) };
+  }
+}
+
+function resolveSafeExportPath(rawPath, baseDir = null) {
+  try {
+    if (!rawPath || typeof rawPath !== 'string') return null;
+    const dir = path.resolve(baseDir || getDefaultExportDir());
+    if (!fs.existsSync(dir) || !fs.existsSync(rawPath)) return null;
+    const realDir = fs.realpathSync(dir);
+    const realTarget = fs.realpathSync(rawPath);
+    const prefix = realDir.endsWith(path.sep) ? realDir : (realDir + path.sep);
+    if (realTarget === realDir || realTarget.startsWith(prefix)) return realTarget;
+  } catch {}
+  return null;
+}
+
+function computeContextHealth(active, ctxPct, ctxWin) {
+  const hist = Array.isArray(active?.turnHistory) ? active.turnHistory : [];
+  const cap = ctxWin || 258400;
+  const used = active?.contextUsed || 0;
+  if (!hist.length) {
+    return {
+      status: ctxPct >= 85 ? 'critical' : ctxPct >= 75 ? 'warning' : 'healthy',
+      avgGrowthPerTurn: 0,
+      estTurnsLeft: null,
+      peakJump: null,
+      advice: `上下文平稳 · 缓存命中 ${(active?.cacheHitRate || 0).toFixed(0)}%`
+    };
+  }
+  let startIdx = 0;
+  for (let i = hist.length - 1; i >= 0; i--) {
+    if (hist[i]?.compacted) { startIdx = i; break; }
+  }
+  const seg = hist.slice(startIdx);
+  const deltas = [];
+  let peakJump = null;
+  for (let i = 1; i < seg.length; i++) {
+    const prev = Number(seg[i - 1]?.tokens || 0);
+    const cur = Number(seg[i]?.tokens || 0);
+    const d = cur - prev;
+    if (d > 0) {
+      deltas.push(d);
+      if (d >= 12000 && (!peakJump || d > peakJump.deltaTokens)) {
+        peakJump = {
+          turnIndex: startIdx + i + 1,
+          deltaTokens: d,
+          timestamp: seg[i]?.timestamp || null
+        };
+      }
+    }
+  }
+  let avgGrowth = deltas.length
+    ? Math.round(deltas.reduce((a, b) => a + b, 0) / deltas.length)
+    : (seg.length >= 2 && used > 0 ? Math.round(used / seg.length) : 0);
+  if (avgGrowth < 0) avgGrowth = 0;
+  const remainToWarn = Math.max(0, Math.round(cap * 0.85) - used);
+  const estTurnsLeft = avgGrowth >= 800 ? Math.max(0, Math.floor(remainToWarn / avgGrowth)) : null;
+
+  let status = 'healthy';
+  let advice = `结构健康 · 缓存命中 ${(active?.cacheHitRate || 0).toFixed(0)}%`;
+  if (ctxPct >= 85) {
+    status = 'critical';
+    advice = '上下文已高危，建议立即 /compact 或交接';
+  } else if (peakJump && peakJump.deltaTokens >= 35000) {
+    status = ctxPct >= 65 ? 'warning' : 'healthy';
+    advice = `第 ${peakJump.turnIndex} 轮陡增 +${Math.round(peakJump.deltaTokens / 1000)}K${estTurnsLeft != null ? ` · 距 85% 约剩 ${estTurnsLeft} 轮` : ''}`;
+  } else if (estTurnsLeft != null && estTurnsLeft <= 6) {
+    status = 'warning';
+    advice = `增长偏快 · 距 85% 约还可聊 ${estTurnsLeft} 轮`;
+  } else if (estTurnsLeft != null) {
+    advice = `结构健康 · 距 85% 约还可聊 ${estTurnsLeft} 轮`;
+  }
+  return { status, avgGrowthPerTurn: avgGrowth, estTurnsLeft, peakJump, advice };
+}
+
+function extractSearchSnippet(rawText, tokens) {
+  const clean = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  const low = clean.toLowerCase();
+  let firstPos = -1;
+  for (const tk of tokens) {
+    const idx = low.indexOf(tk);
+    if (idx < 0) return null;
+    if (firstPos < 0 || idx < firstPos) firstPos = idx;
+  }
+  const maxLen = 200;
+  let start = Math.max(0, firstPos - 52);
+  let end = Math.min(clean.length, start + maxLen);
+  if (end - start < maxLen && start > 0) start = Math.max(0, end - maxLen);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < clean.length ? '…' : '';
+  return prefix + clean.slice(start, end).trim() + suffix;
+}
+
+let _titleIndexCache = { path: '', mtimeMs: -1, size: -1, map: new Map() };
+async function readSessionTitleIndex(homeDir) {
+  const idxPath = path.join(homeDir, 'session_index.jsonl');
+  try {
+    const st = await fsp.stat(idxPath);
+    if (_titleIndexCache.path === idxPath && _titleIndexCache.mtimeMs === st.mtimeMs && _titleIndexCache.size === st.size) {
+      return _titleIndexCache.map;
+    }
+    const map = new Map();
+    const raw = await fsp.readFile(idxPath, 'utf8');
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line);
+        if (UUID_RE.test(row?.id || '') && typeof row?.thread_name === 'string' && row.thread_name.trim()) {
+          map.set(row.id, row.thread_name.trim().slice(0, 72));
+        }
+      } catch {}
+    }
+    _titleIndexCache = { path: idxPath, mtimeMs: st.mtimeMs, size: st.size, map };
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
+function normalizeTiboReset(forecast, stats, resets, source = 'lunarwerx', nowMs = Date.now()) {
+  const parseTs = v => {
+    const n = Date.parse(String(v || ''));
+    return Number.isFinite(n) ? n : null;
+  };
+  const pct = v => (Number.isFinite(Number(v)) ? Math.round(Number(v) * 1000) / 10 : null);
+  const lastResetAt = parseTs(forecast?.lastResetAt || stats?.lastResetAt || resets?.[0]?.at || resets?.[0]?.announced_at);
+  const hoursSinceLastReset = Number.isFinite(Number(stats?.hoursSinceLastReset))
+    ? Math.round(Number(stats.hoursSinceLastReset) * 10) / 10
+    : (lastResetAt ? Math.max(0, Math.round(((nowMs - lastResetAt) / 3600000) * 10) / 10) : null);
+  const prob24h = pct(forecast?.next24Hours?.probability);
+  const prob24hLow = pct(forecast?.next24Hours?.low);
+  const prob24hHigh = pct(forecast?.next24Hours?.high);
+  const prob6h = pct(forecast?.nearTerm?.probability);
+  const recentMeanDays = Number.isFinite(Number(stats?.gaps?.recentMeanDays)) ? Math.round(Number(stats.gaps.recentMeanDays) * 10) / 10 : null;
+  const recentMedianDays = Number.isFinite(Number(stats?.gaps?.recentMedianDays)) ? Math.round(Number(stats.gaps.recentMedianDays) * 10) / 10 : null;
+  const meanDays = Number.isFinite(Number(stats?.gaps?.meanDays)) ? Math.round(Number(stats.gaps.meanDays) * 10) / 10 : null;
+  const totalResets = Number.isFinite(Number(stats?.totalResets)) ? Number(stats.totalResets) : null;
+  const resetsLast30Days = Number.isFinite(Number(stats?.resetsLast30Days)) ? Number(stats.resetsLast30Days) : null;
+  const bankedCount = Number.isFinite(Number(stats?.banked?.count)) ? Number(stats.banked.count) : null;
+  const bankedLastAt = parseTs(stats?.banked?.lastAt);
+  const cm24 = forecast?.liveAccuracy?.currentModel?.twentyFourHours || forecast?.liveAccuracy?.twentyFourHours || null;
+  const acc = forecast?.accuracy || null;
+  const modelAccuracy = (cm24 || acc) ? {
+    version: String(forecast?.liveAccuracy?.currentModel?.version || forecast?.comparisons?.modelVersion || '').slice(0, 40),
+    observed24hPct: pct(cm24?.observedRate ?? acc?.observedRate),
+    forecast24hPct: pct(cm24?.meanForecast ?? acc?.meanForecast),
+    bandHits: Number.isFinite(Number(acc?.bandHits)) ? Number(acc.bandHits) : null,
+    bandCounted: Number.isFinite(Number(acc?.bandCounted)) ? Number(acc.bandCounted) : null
+  } : null;
+
+  const p24 = prob24h ?? 0;
+  let level = 'low';
+  let levelLabel = '偏低';
+  if (p24 >= 55) { level = 'hot'; levelLabel = '高热'; }
+  else if (p24 >= 35) { level = 'warm'; levelLabel = '升温'; }
+  else if (p24 >= 15) { level = 'watch'; levelLabel = '观望'; }
+
+  const daysSince = hoursSinceLastReset != null ? Math.round((hoursSinceLastReset / 24) * 10) / 10 : null;
+  let summaryZh = '统计模型推算（非固定排期）';
+  if (daysSince != null && recentMeanDays != null) {
+    if (level === 'hot') summaryZh = `已等待 ${daysSince} 天（超过近均 ${recentMeanDays} 天），进入高热触发窗口`;
+    else if (level === 'warm') summaryZh = `已等待 ${daysSince} 天（逼近近均 ${recentMeanDays} 天），留意 @thsottiaux 动态`;
+    else if (level === 'watch') summaryZh = `距上次全员重置 ${daysSince} 天（近均 ${recentMeanDays} 天），存在触发可能`;
+    else summaryZh = `距上次全员重置仅 ${daysSince} 天（近均 ${recentMeanDays} 天），暂未到高频窗口`;
+  } else if (daysSince != null) {
+    summaryZh = `距上次 @thsottiaux 官宣全员重置已 ${daysSince} 天`;
+  }
+
+  const recent = (Array.isArray(resets) ? resets : []).slice(0, 6).map(it => {
+    const at = parseTs(it?.at || it?.announced_at);
+    const rawTxt = String(it?.announcement?.text || it?.display_text || it?.text || '').replace(/https?:\/\/t\.co\/\S+/g, '').replace(/\s+/g, ' ').trim();
+    const url = String(it?.announcement?.url || it?.tweet_url || '');
+    return {
+      at,
+      gapDays: Number.isFinite(Number(it?.gapDays)) ? Math.round(Number(it.gapDays) * 10) / 10 : null,
+      text: rawTxt.slice(0, 110) || 'Global Codex usage limits reset',
+      url: /^https:\/\/(x|twitter)\.com\//i.test(url) ? url : ''
+    };
+  }).filter(x => x.at);
+
+  if (!lastResetAt && prob24h == null && !recent.length) return null;
+  return {
+    ok: true,
+    source,
+    fetchedAt: nowMs,
+    lastResetAt,
+    hoursSinceLastReset,
+    daysSince,
+    prob24h,
+    prob24hLow,
+    prob24hHigh,
+    prob6h,
+    level,
+    levelLabel,
+    summaryZh,
+    totalResets,
+    resetsLast30Days,
+    bankedCount,
+    bankedLastAt,
+    recentMeanDays,
+    recentMedianDays,
+    meanDays,
+    modelAccuracy,
+    recent
+  };
+}
+
+async function fetchTiboResetForecast({ signal = null, isCancelled = null } = {}) {
+  const aborted = () => Boolean(signal?.aborted || isCancelled?.());
+  const getJson = async url => {
+    if (aborted()) throw new Error('aborted');
+    const tSig = AbortSignal.timeout(4500);
+    const sig = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, tSig]) : tSig;
+    const r = await fetch(url, { signal: sig, headers: { 'User-Agent': 'CodexPulse/1.0' } });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.json();
+  };
+  if (aborted()) return null;
+  try {
+    const [forecast, stats, resetsRes] = await Promise.all([
+      getJson('https://codex.lunarwerx.com/api/v1/forecast'),
+      getJson('https://codex.lunarwerx.com/api/v1/stats').catch(() => null),
+      getJson('https://codex.lunarwerx.com/api/v1/resets?limit=6').catch(() => null)
+    ]);
+    if (aborted()) return null;
+    const norm = normalizeTiboReset(forecast, stats, resetsRes?.resets || [], 'lunarwerx');
+    if (norm) return norm;
+  } catch {}
+  if (aborted()) return null;
+  try {
+    const fb = await getJson('https://codex-resets.com/api/resets');
+    if (aborted()) return null;
+    const norm = normalizeTiboReset(null, null, fb?.events || [], 'codex-resets');
+    if (norm) return norm;
+  } catch {}
+  return null;
+}
+
+class CodexDataEngine extends EventEmitter {
+  constructor(home = codexHome(), opts = {}) {
+    super();
+    this.home = path.resolve(home);
+    const isDefaultHome = this.home.toLowerCase() === codexHome().toLowerCase();
+    this.cachePath = opts.cachePath === false ? null : (typeof opts.cachePath === 'string' ? opts.cachePath : (isDefaultHome ? defaultSessionCachePath() : null));
+    this._cacheLoaded = false;
+    this._cacheMap = new Map();
+    this._cacheSaveTimer = null;
+    this._cacheDirty = false;
+    this._cacheDirtySince = 0;
+    this._cacheWriting = false;
+    this.cacheHits = 0;
+    this.roots = [path.join(this.home, 'sessions'), path.join(this.home, 'archived_sessions')];
+    this.parsers = new Map();
+    this.titleIndex = new Map();
+    this.ipc = new CodexIpcWatcher();
+    this.officialQuota = null;
+    this.tiboReset = null;
+    this.selectedThreadId = null;
+    this.uiThreadId = null;
+    this.uiIsNewChat = false;
+    this.uiThreadAt = 0;
+    this.lockedThreadId = null;
+    this.gitCache = new Map();
+    this.gitInFlight = new Map();
+    this.gitDiffCache = new Map();
+    this.gitDiffInFlight = new Map();
+    this.scope = 'current';
+    this.passiveQuotaOnly = false;
+    this.communityForecastEnabled = opts.communityForecastEnabled === true;
+    this._quotaReader = typeof opts.quotaReader === 'function' ? opts.quotaReader : readOfficialQuota;
+    this._autoFetchQuota = opts.fetchQuota !== false;
+    this._started = false;
+    this._watchEnabled = false;
+    this._tiboGen = 0;
+    this._tiboAbort = null;
+    this._lastPassiveQuotaAt = 0;
+    this._wasActiveTurn = false;
+    this.watchers = [];
+    this.scanTimer = null;
+    this.quotaTimer = null;
+    this.tiboTimer = null;
+    this.debounce = null;
+    this._scanPromise = null;
+    this._scanQueued = false;
+    this._scanGen = 0;
+    this.stopped = false;
+  }
+
+  setScope(scope) {
+    if ((scope === 'current' || scope === 'all') && this.scope !== scope) {
+      this.scope = scope;
+      this.emit('update', this.snapshot());
+    }
+  }
+
+  setLockedThread(threadId) {
+    this.lockedThreadId = (typeof threadId === 'string' && UUID_RE.test(threadId)) ? threadId : null;
+    if (this.lockedThreadId) {
+      this.uiThreadId = null;
+      this.uiIsNewChat = false;
+    }
+    this.emit('update', this.snapshot());
+  }
+
+  setUiThread(threadId, isNewChat = false, { releaseLock = true } = {}) {
+    const tid = (typeof threadId === 'string' && UUID_RE.test(threadId)) ? threadId : null;
+    if (releaseLock) this.lockedThreadId = null;
+    this.uiIsNewChat = Boolean(isNewChat && !tid);
+    this.uiThreadId = tid;
+    this.uiThreadAt = Date.now();
+    this.selectedThreadId = tid;
+    let hasParser = false;
+    if (tid) {
+      for (const p of this.parsers.values()) {
+        if (p.threadId === tid) { hasParser = true; break; }
+      }
+    }
+    return { threadId: tid, isNewChat: this.uiIsNewChat, hasParser };
+  }
+
+  setPassiveQuotaOnly(enabled) {
+    this.passiveQuotaOnly = Boolean(enabled);
+  }
+
+  _syncTiboPolling(fetchNow = false) {
+    if (!this.communityForecastEnabled || this.stopped || !this._autoFetchQuota) {
+      if (this.tiboTimer) { clearInterval(this.tiboTimer); this.tiboTimer = null; }
+      return;
+    }
+    if (this._watchEnabled && !this.tiboTimer) {
+      this.tiboTimer = setInterval(() => { void this.refreshTiboReset(); }, 10 * 60 * 1000);
+    }
+    if (fetchNow) void this.refreshTiboReset();
+  }
+
+  setCommunityForecastEnabled(enabled) {
+    const next = Boolean(enabled);
+    const changed = this.communityForecastEnabled !== next;
+    this.communityForecastEnabled = next;
+    if (!next) {
+      this._tiboGen += 1;
+      try { this._tiboAbort?.abort(); } catch {}
+      this._tiboAbort = null;
+      if (this.tiboTimer) { clearInterval(this.tiboTimer); this.tiboTimer = null; }
+      if (this.tiboReset !== null) {
+        this.tiboReset = null;
+        if (!this.stopped) this.emit('update', this.snapshot());
+      }
+      return;
+    }
+    if (changed && this._started && !this.stopped) {
+      this._syncTiboPolling(true);
+    }
+  }
+
+  async start({ watch = true, fetchQuota = true, progressive = false } = {}) {
+    this._watchEnabled = Boolean(watch);
+    this._autoFetchQuota = Boolean(fetchQuota);
+    await this.scan(true, progressive);
+    if (this.stopped) return;
+    this._started = true;
+    if (this._autoFetchQuota) {
+      if (!this.passiveQuotaOnly) void this.refreshQuota();
+      if (watch && !this.quotaTimer) {
+        this.quotaTimer = setInterval(() => {
+          if (this._autoFetchQuota && !this.passiveQuotaOnly && !this.stopped) void this.refreshQuota();
+        }, 5 * 60 * 1000);
+      }
+      if (this.communityForecastEnabled) this._syncTiboPolling(true);
+    }
+    if (!watch || this.stopped) return;
+    this.ipc.on('thread', tid => {
+      if (this.uiThreadId || this.uiIsNewChat) return;
+      if (tid && tid !== this.selectedThreadId) {
+        this.selectedThreadId = tid;
+        this.emit('update', this.snapshot());
+      }
+    });
+    this.ipc.start();
+    for (const root of this.roots) {
+      try {
+        if (!fs.existsSync(root)) continue;
+        const w = fs.watch(root, { recursive: true }, (_, name) => {
+          if (name && !String(name).endsWith('.jsonl')) return;
+          clearTimeout(this.debounce);
+          this.debounce = setTimeout(() => { void this.scan(false); }, 260);
+        });
+        w.on('error', () => {});
+        this.watchers.push(w);
+      } catch {}
+    }
+    this.scanTimer = setInterval(() => { void this.scan(false); }, 6000);
+  }
+
+  stop() {
+    this.stopped = true;
+    this._tiboGen += 1;
+    try { this._tiboAbort?.abort(); } catch {}
+    this._tiboAbort = null;
+    clearTimeout(this.debounce);
+    this.debounce = null;
+    if (this._cacheSaveTimer) {
+      clearTimeout(this._cacheSaveTimer);
+      this._cacheSaveTimer = null;
+    }
+    if (this._cacheDirty) {
+      this.saveDiskCacheSync();
+    }
+    if (this.scanTimer) { clearInterval(this.scanTimer); this.scanTimer = null; }
+    if (this.quotaTimer) { clearInterval(this.quotaTimer); this.quotaTimer = null; }
+    if (this.tiboTimer) { clearInterval(this.tiboTimer); this.tiboTimer = null; }
+    this.ipc.stop();
+    for (const w of this.watchers) { try { w.close(); } catch {} }
+    this.watchers = [];
+  }
+
+  async refreshQuota() {
+    const q = await this._quotaReader();
+    if (!this.stopped && q && q.windows.length) {
+      this.officialQuota = q;
+      this.emit('update', this.snapshot());
+    }
+    return q;
+  }
+
+  async refreshTiboReset({ force = false } = {}) {
+    if (this.stopped || (!this.communityForecastEnabled && !force)) return null;
+    const gen = ++this._tiboGen;
+    try { this._tiboAbort?.abort(); } catch {}
+    const ac = new AbortController();
+    this._tiboAbort = ac;
+    const isCancelled = () => this.stopped || gen !== this._tiboGen || (!force && !this.communityForecastEnabled);
+    try {
+      const t = await fetchTiboResetForecast({ signal: ac.signal, isCancelled });
+      if (!isCancelled() && t && t.ok) {
+        this.tiboReset = t;
+        this.emit('update', this.snapshot());
+        return t;
+      }
+      return null;
+    } finally {
+      if (this._tiboAbort === ac) this._tiboAbort = null;
+    }
+  }
+
+  loadDiskCacheOnce() {
+    if (this._cacheLoaded) return;
+    this._cacheLoaded = true;
+    if (!this.cachePath) return;
+    try {
+      let target = this.cachePath;
+      if (!fs.existsSync(target) && target.endsWith('.gz')) {
+        const legacy = target.slice(0, -3);
+        if (fs.existsSync(legacy)) {
+          target = legacy;
+          this._cacheDirty = true; // migrate legacy plain JSON to gzip on next save
+        }
+      }
+      if (!fs.existsSync(target)) return;
+      const buf = fs.readFileSync(target);
+      const text = (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)
+        ? zlib.gunzipSync(buf).toString('utf8')
+        : buf.toString('utf8');
+      const raw = JSON.parse(text);
+      if (!raw || raw.version !== SESSION_CACHE_VERSION || !raw.files || typeof raw.files !== 'object') return;
+      for (const [k, v] of Object.entries(raw.files)) {
+        if (v && typeof v === 'object') this._cacheMap.set(k, v);
+      }
+    } catch {}
+  }
+
+  getOrCreateParser(filePath) {
+    let parser = this.parsers.get(filePath);
+    if (parser) return parser;
+    parser = new SessionFileParser(filePath);
+    const cached = this._cacheMap.get(filePath);
+    if (cached) {
+      let ok = false;
+      try { ok = parser.hydrateCache(cached); } catch { ok = false; }
+      if (ok) {
+        this.cacheHits++;
+      } else {
+        this._cacheMap.delete(filePath);
+        parser.reset();
+      }
+    }
+    this.parsers.set(filePath, parser);
+    return parser;
+  }
+
+  buildDiskCachePayload() {
+    const filesObj = {};
+    for (const [f, parser] of this.parsers.entries()) {
+      const rec = parser.toCache();
+      if (rec) filesObj[f] = rec;
+    }
+    return JSON.stringify({ version: SESSION_CACHE_VERSION, savedAt: Date.now(), files: filesObj });
+  }
+
+  cleanupLegacyPlainCache() {
+    if (!this.cachePath || !this.cachePath.endsWith('.gz')) return;
+    const legacy = this.cachePath.slice(0, -3);
+    try { if (fs.existsSync(legacy)) fs.unlinkSync(legacy); } catch {}
+  }
+
+  saveDiskCacheSync() {
+    if (!this.cachePath) return false;
+    try {
+      const jsonStr = this.buildDiskCachePayload();
+      const outBuf = this.cachePath.endsWith('.gz')
+        ? zlib.gzipSync(Buffer.from(jsonStr, 'utf8'), { level: 1 })
+        : Buffer.from(jsonStr, 'utf8');
+      fs.mkdirSync(path.dirname(this.cachePath), { recursive: true });
+      const tmpPath = `${this.cachePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, outBuf);
+      fs.renameSync(tmpPath, this.cachePath);
+      this._cacheDirty = false;
+      this._cacheDirtySince = 0;
+      this.cleanupLegacyPlainCache();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async saveDiskCacheAsync() {
+    if (!this.cachePath || this._cacheWriting) return false;
+    this._cacheWriting = true;
+    try {
+      const jsonStr = this.buildDiskCachePayload();
+      const rawBuf = Buffer.from(jsonStr, 'utf8');
+      const outBuf = this.cachePath.endsWith('.gz')
+        ? await gzipAsync(rawBuf, { level: 1 })
+        : rawBuf;
+      await fsp.mkdir(path.dirname(this.cachePath), { recursive: true });
+      const tmpPath = `${this.cachePath}.${process.pid}.${Date.now()}.tmp`;
+      await fsp.writeFile(tmpPath, outBuf);
+      await fsp.rename(tmpPath, this.cachePath);
+      this._cacheDirty = false;
+      this._cacheDirtySince = 0;
+      this.cleanupLegacyPlainCache();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this._cacheWriting = false;
+      if (this._cacheDirty && !this.stopped && !this._cacheSaveTimer) {
+        this.scheduleDiskCacheSave();
+      }
+    }
+  }
+
+  scheduleDiskCacheSave() {
+    if (!this.cachePath || this.stopped) return;
+    const now = Date.now();
+    this._cacheDirty = true;
+    if (!this._cacheDirtySince) this._cacheDirtySince = now;
+    const age = now - this._cacheDirtySince;
+    // Low-wear SSD policy: 25s quiet debounce, capped at 60s max delay during continuous streaming
+    const delay = age >= 60000 ? 500 : Math.min(25000, Math.max(1000, 60000 - age));
+    clearTimeout(this._cacheSaveTimer);
+    this._cacheSaveTimer = setTimeout(() => {
+      this._cacheSaveTimer = null;
+      if (!this.stopped) void this.saveDiskCacheAsync();
+    }, delay);
+  }
+
+  async scan(initial = false, progressive = false) {
+    if (this.stopped) return;
+    if (this._scanPromise) {
+      this._scanQueued = true;
+      return this._scanPromise;
+    }
+    const run = async () => {
+      try {
+        await this._scanOnce(initial, progressive);
+        while (this._scanQueued && !this.stopped) {
+          this._scanQueued = false;
+          await this._scanOnce(false, false);
+        }
+      } catch {
+        // Isolate scan errors so background watchers/timers never crash the daemon
+      } finally {
+        this._scanPromise = null;
+      }
+    };
+    this._scanPromise = run();
+    return this._scanPromise;
+  }
+
+  async _scanOnce(initial = false, progressive = false) {
+    this.loadDiskCacheOnce();
+    const myGen = ++this._scanGen;
+    const files = await discoverJsonl(this.roots);
+    if (this.stopped || myGen !== this._scanGen) return;
+    this.titleIndex = await readSessionTitleIndex(this.home);
+    if (this.stopped || myGen !== this._scanGen) return;
+    const seen = new Set(files);
+    let removedAny = false;
+    for (const f of this.parsers.keys()) {
+      if (!seen.has(f)) {
+        this.parsers.delete(f);
+        removedAny = true;
+      }
+    }
+    for (const f of this._cacheMap.keys()) {
+      if (!seen.has(f)) this._cacheMap.delete(f);
+    }
+
+    if (initial && progressive && files.length > 4) {
+      const withMtime = await Promise.all(files.map(async f => {
+        try { const st = await fsp.stat(f); return { f, m: st.mtimeMs }; }
+        catch { return { f, m: 0 }; }
+      }));
+      if (this.stopped || myGen !== this._scanGen) return;
+      withMtime.sort((a, b) => b.m - a.m);
+      const hot = withMtime.slice(0, 3).map(x => x.f);
+      const rest = withMtime.slice(3).map(x => x.f);
+      let hotDirty = false;
+      for (const f of hot) {
+        if (this.stopped || myGen !== this._scanGen) return;
+        const parser = this.getOrCreateParser(f);
+        if (await parser.refresh()) hotDirty = true;
+      }
+      if (!this.ipc.selectedThreadId && !this.uiThreadId && !this.uiIsNewChat) {
+        const routeTid = await readLatestDesktopRouteThread();
+        if (routeTid) this.selectedThreadId = routeTid;
+      }
+      if (!this.stopped && myGen === this._scanGen) {
+        try { this.emit('update', this.snapshot()); } catch {}
+      }
+
+      void (async () => {
+        try {
+          let changed = false;
+          let parsedAny = hotDirty;
+          for (let i = 0; i < rest.length; i++) {
+            if (this.stopped || myGen !== this._scanGen) return;
+            const f = rest[i];
+            if (!fs.existsSync(f)) continue;
+            const hadCache = this._cacheMap.has(f);
+            const parser = this.getOrCreateParser(f);
+            const refreshed = await parser.refresh();
+            if (this.stopped || myGen !== this._scanGen) {
+              if (!fs.existsSync(f)) this.parsers.delete(f);
+              return;
+            }
+            if (refreshed || hadCache) changed = true;
+            if (refreshed) parsedAny = true;
+            if ((i + 1) % 12 === 0) {
+              await new Promise(r => setImmediate(r));
+            }
+          }
+          if (this.stopped || myGen !== this._scanGen) return;
+          if (parsedAny) this.scheduleDiskCacheSave();
+          if (changed && !this.stopped && myGen === this._scanGen) {
+            try { this.emit('update', this.snapshot()); } catch {}
+          }
+        } catch {}
+      })();
+      return;
+    }
+
+    let anyChanged = initial || removedAny;
+    let parsedAny = false;
+    for (const f of files) {
+      if (this.stopped || myGen !== this._scanGen) return;
+      const parser = this.getOrCreateParser(f);
+      if (await parser.refresh()) { anyChanged = true; parsedAny = true; }
+    }
+    if (this.stopped || myGen !== this._scanGen) return;
+    if (parsedAny || removedAny) this.scheduleDiskCacheSave();
+    if (anyChanged && !this.stopped) {
+      try {
+        const snap = this.snapshot();
+        const curBusy = Boolean(snap.session?.activeTurn);
+        if (this._autoFetchQuota && this._wasActiveTurn && !curBusy && this.passiveQuotaOnly && (Date.now() - this._lastPassiveQuotaAt >= 15000)) {
+          this._lastPassiveQuotaAt = Date.now();
+          void this.refreshQuota();
+        }
+        this._wasActiveTurn = curBusy;
+        this.emit('update', snap);
+      } catch {}
+    }
+    if (!this.ipc.selectedThreadId && !this.uiThreadId && !this.uiIsNewChat) {
+      const routeTid = await readLatestDesktopRouteThread();
+      if (routeTid && routeTid !== this.selectedThreadId) {
+        this.selectedThreadId = routeTid;
+        if (!this.stopped) {
+          try { this.emit('update', this.snapshot()); } catch {}
+        }
+      }
+    }
+  }
+
+  snapshot(override = null) {
+    const allParsers = [...this.parsers.values()];
+    allParsers.sort((a, b) => (b.updatedAt || b.mtimeMs) - (a.updatedAt || a.mtimeMs));
+    const STATUS_PRIO = { running: 4, waiting: 3, error: 2, completed: 1, idle: 0 };
+    const nowMs = Date.now();
+    const isWaitingEffective = p => {
+      if (!p || !p.waitingForInput) return false;
+      const lastActAt = p.updatedAt || p.mtimeMs || 0;
+      return !(lastActAt > 0 && (nowMs - lastActAt > 60 * 60 * 1000));
+    };
+    const computeSessionStatus = p => {
+      if (!p) return 'idle';
+      const lastActAt = p.updatedAt || p.mtimeMs || 0;
+      const staleRun = lastActAt > 0 && (nowMs - lastActAt > 20 * 60 * 1000);
+      if (isWaitingEffective(p)) return 'waiting';
+      if (p.activeTurn && !staleRun && ['thinking', 'tool', 'generating'].includes(p.activePhase)) return 'running';
+      if (p.lastErrorAt && nowMs - p.lastErrorAt < 600000 && (!p.completedAt || p.lastErrorAt >= p.completedAt)) return 'error';
+      if (p.completedAt && nowMs - p.completedAt < 600000) return 'completed';
+      return 'idle';
+    };
+
+    // Group paginated rollout files sharing the same canonical threadId into logical threads
+    const groupMap = new Map();
+    for (const p of allParsers) {
+      const key = p.threadId || p.filename;
+      let g = groupMap.get(key);
+      if (!g) {
+        g = {
+          key,
+          threadId: p.threadId || null,
+          primary: p,
+          parsers: [],
+          isSubagent: false,
+          parentThreadId: null,
+          agentNickname: '',
+          agentRole: '',
+          agentPath: '',
+          depth: 0,
+          startedAt: 0,
+          updatedAt: 0
+        };
+        groupMap.set(key, g);
+      }
+      g.parsers.push(p);
+      const upd = p.updatedAt || Math.round(p.mtimeMs || 0);
+      if (upd > g.updatedAt) { g.updatedAt = upd; g.primary = p; }
+      if (p.startedAt && (!g.startedAt || p.startedAt < g.startedAt)) g.startedAt = p.startedAt;
+      if (p.isSubagent || p.parentThreadId) g.isSubagent = true;
+      if (!g.parentThreadId && p.parentThreadId) g.parentThreadId = p.parentThreadId;
+      if (!g.agentNickname && p.agentNickname) g.agentNickname = p.agentNickname;
+      if (!g.agentRole && p.agentRole) g.agentRole = p.agentRole;
+      if (!g.agentPath && p.agentPath) g.agentPath = p.agentPath;
+      if (p.depth > g.depth) g.depth = p.depth;
+    }
+
+    // Deduplicate per-thread token & cost metrics across paginated rollout files (exact multi-model pricing)
+    const threadGroups = [...groupMap.values()];
+    for (const g of threadGroups) {
+      const respMap = new Map();
+      let maxLegacyTotals = emptyUsage();
+      let canonicalLegacyParser = g.primary;
+      let bestModel = g.primary.model || '';
+      let status = 'idle';
+      const toolEvents = [];
+      let errorCalls = 0;
+      let compactions = 0;
+      for (const p of g.parsers) {
+        if (!bestModel && p.model) bestModel = p.model;
+        const pLegTot = (p.legacyTotals && p.legacyTotals.total_tokens > 0)
+          ? p.legacyTotals
+          : (p.responses.size === 0 ? p.totals : emptyUsage());
+        if (pLegTot.total_tokens > maxLegacyTotals.total_tokens) {
+          maxLegacyTotals = pLegTot;
+          canonicalLegacyParser = p;
+        }
+        compactions += p.compactions || 0;
+        const st = computeSessionStatus(p);
+        if ((STATUS_PRIO[st] || 0) > (STATUS_PRIO[status] || 0)) status = st;
+        for (const [k, r] of p.responses) respMap.set(k, r);
+        for (const tc of p.toolHistory) {
+          toolEvents.push(tc);
+          if (!tc.ok) errorCalls += 1;
+        }
+      }
+      bestModel = bestModel || 'Codex';
+      g.model = bestModel;
+      g.canonicalLegacyParser = canonicalLegacyParser;
+      const hasUnreconciledLegacy = Boolean(
+        maxLegacyTotals.total_tokens > 0 || (canonicalLegacyParser?.legacyRequestCount || 0) > 0
+      );
+      g.hasUnreconciledLegacy = hasUnreconciledLegacy;
+      let tokens = 0, inputTokens = 0, cachedTokens = 0, outputTokens = 0, costUsd = 0, cacheSavedUsd = 0;
+      if (respMap.size > 0) {
+        for (const r of respMap.values()) {
+          const est = estimateUsageCost(r.usage, r.model);
+          tokens += r.usage.total_tokens || 0;
+          inputTokens += r.usage.input_tokens || 0;
+          cachedTokens += r.usage.cached_input_tokens || 0;
+          outputTokens += r.usage.output_tokens || 0;
+          costUsd += est.costUsd;
+          cacheSavedUsd += est.cacheSavedUsd;
+        }
+      }
+      if (hasUnreconciledLegacy) {
+        const est = estimateUsageCost(maxLegacyTotals, bestModel);
+        tokens += maxLegacyTotals.total_tokens || 0;
+        inputTokens += maxLegacyTotals.input_tokens || 0;
+        cachedTokens += maxLegacyTotals.cached_input_tokens || 0;
+        outputTokens += maxLegacyTotals.output_tokens || 0;
+        costUsd += est.costUsd;
+        cacheSavedUsd += est.cacheSavedUsd;
+      }
+      const billableTokens = Math.max(0, tokens - cachedTokens);
+      const cumulativeCacheRate = inputTokens > 0 ? Math.round((cachedTokens / inputTokens) * 1000) / 10 : 0;
+      // Resolve latest cache rate from the most recent response/parser that actually has an input sample (do not fall back to cumulative 90% when tail page only has session_meta!)
+      let latestCacheRate = null;
+      if (respMap.size > 0) {
+        let latestTs = -Infinity;
+        for (const r of respMap.values()) {
+          if (!r?.usage || !(r.usage.input_tokens > 0)) continue;
+          const rTs = Number.isFinite(r.tsMs) ? r.tsMs : (r.timestamp ? Date.parse(r.timestamp) : 0);
+          if (rTs >= latestTs) {
+            latestTs = rTs;
+            latestCacheRate = Math.round((r.cacheRate || 0) * 10) / 10;
+          }
+        }
+      }
+      if (latestCacheRate == null) {
+        const sortedP = g.parsers.slice().sort((a, b) => (b.updatedAt || b.mtimeMs || 0) - (a.updatedAt || a.mtimeMs || 0));
+        const sampledP = sortedP.find(p => p.hasCacheSample);
+        if (sampledP) latestCacheRate = Number(sampledP.cacheHitRate || 0);
+      }
+      if (latestCacheRate == null) latestCacheRate = cumulativeCacheRate;
+      const ctxWin = g.primary.contextWindow || 258400;
+      const ctxUsed = g.primary.contextUsed || 0;
+      g.responses = respMap;
+      g.tokens = tokens;
+      g.inputTokens = inputTokens;
+      g.cachedTokens = cachedTokens;
+      g.outputTokens = outputTokens;
+      g.billableTokens = billableTokens;
+      g.costUsd = Math.round(costUsd * 10000) / 10000;
+      g.cacheSavedUsd = Math.round(cacheSavedUsd * 10000) / 10000;
+      g.cacheHitRate = cumulativeCacheRate;
+      g.latestCacheRate = latestCacheRate;
+      g.turnCount = respMap.size + (hasUnreconciledLegacy ? (canonicalLegacyParser.legacyRequestCount || g.primary.turnHistory.length || 0) : 0);
+      g.compactions = compactions;
+      g.status = status;
+      g.toolCalls = toolEvents.length;
+      g.errorCalls = errorCalls;
+      g.recentTools = toolEvents
+        .slice()
+        .sort((a, b) => Date.parse(b.timestamp || 0) - Date.parse(a.timestamp || 0))
+        .slice(0, 4)
+        .map(t => ({ name: t.name, kind: t.kind, durationMs: t.durationMs, ok: t.ok }));
+      g.contextPercent = Math.min(100, Math.round((ctxUsed / ctxWin) * 1000) / 10);
+      g.folderName = g.primary.folderName || g.parsers.find(x => x.folderName)?.folderName || '';
+      g.cwd = g.primary.cwd || g.parsers.find(x => x.cwd)?.cwd || '';
+      g.title = g.primary.title || g.parsers.find(x => x.title)?.title || '';
+    }
+    threadGroups.sort((a, b) => b.updatedAt - a.updatedAt);
+
+    const groupById = new Map();
+    for (const g of threadGroups) {
+      if (g.threadId) groupById.set(g.threadId, g);
+    }
+    const resolveRootMain = g => {
+      let cur = g;
+      const seen = new Set();
+      while (cur && cur.isSubagent && cur.parentThreadId && !seen.has(cur.threadId)) {
+        seen.add(cur.threadId);
+        const parent = groupById.get(cur.parentThreadId);
+        if (!parent) break;
+        cur = parent;
+      }
+      return cur;
+    };
+
+    const mainGroups = threadGroups.filter(g => !g.isSubagent);
+    const subagentGroupsAll = threadGroups.filter(g => g.isSubagent);
+    const childrenByRoot = new Map();
+    for (const sg of subagentGroupsAll) {
+      const root = resolveRootMain(sg);
+      const rootId = (root && !root.isSubagent && root.threadId) ? root.threadId : sg.parentThreadId;
+      if (!rootId) continue;
+      let arr = childrenByRoot.get(rootId);
+      if (!arr) { arr = []; childrenByRoot.set(rootId, arr); }
+      arr.push(sg);
+    }
+
+    const hasOverride = Boolean(override && typeof override === 'object');
+    const overrideIsolated = Boolean(hasOverride && (override.isolated || 'lockedThreadId' in override));
+    const effectiveLockedId = overrideIsolated
+      ? (typeof override.lockedThreadId === 'string' && UUID_RE.test(override.lockedThreadId) ? override.lockedThreadId : null)
+      : this.lockedThreadId;
+    const overrideTid = hasOverride && typeof override.threadId === 'string' && UUID_RE.test(override.threadId)
+      ? override.threadId
+      : null;
+    const isNewChat = hasOverride
+      ? Boolean(!effectiveLockedId && override.isNewChat && !overrideTid)
+      : Boolean(!effectiveLockedId && this.uiIsNewChat);
+    const overrideTitle = hasOverride && typeof override.title === 'string' ? override.title.trim() : '';
+
+    let activeGroup = null;
+    if (!isNewChat) {
+      if (effectiveLockedId) {
+        activeGroup = groupById.get(effectiveLockedId) || null;
+      } else if (overrideTid) {
+        activeGroup = mainGroups.find(g => g.threadId === overrideTid) || groupById.get(overrideTid) || null;
+      } else if (!overrideIsolated) {
+        if (this.uiThreadId) {
+          activeGroup = mainGroups.find(g => g.threadId === this.uiThreadId) || groupById.get(this.uiThreadId) || null;
+        }
+        if (!activeGroup && !this.uiThreadId && this.selectedThreadId) {
+          activeGroup = mainGroups.find(g => g.threadId === this.selectedThreadId) || groupById.get(this.selectedThreadId) || null;
+        }
+        if (!activeGroup && !this.uiThreadId) activeGroup = mainGroups[0] || threadGroups[0] || null;
+      } else {
+        activeGroup = mainGroups[0] || threadGroups[0] || null;
+      }
+      // Never silently land on a subagent when not explicitly locked — promote to its parent main session
+      if (!effectiveLockedId && activeGroup?.isSubagent) {
+        const promoted = resolveRootMain(activeGroup);
+        if (promoted && !promoted.isSubagent) activeGroup = promoted;
+      }
+    }
+    const pendingSelectedTid = !isNewChat
+      ? (effectiveLockedId || overrideTid || (!overrideIsolated && this.uiThreadId && !activeGroup ? this.uiThreadId : null))
+      : null;
+    const blankUiSession = Boolean(isNewChat || (pendingSelectedTid && !activeGroup));
+
+    const active = activeGroup?.primary || null;
+    const soloSubagent = Boolean(activeGroup?.isSubagent);
+    const activeMainGroup = activeGroup ? (activeGroup.isSubagent ? resolveRootMain(activeGroup) : activeGroup) : null;
+    const activeSubagentsRaw = (activeMainGroup?.threadId ? (childrenByRoot.get(activeMainGroup.threadId) || []) : []).slice();
+    activeSubagentsRaw.sort((a, b) => (STATUS_PRIO[b.status] - STATUS_PRIO[a.status]) || (b.updatedAt - a.updatedAt));
+
+    const resolveGroupTitle = g => {
+      if (!g) return '本地会话';
+      if (g.title) return g.title;
+      if (g.threadId && this.titleIndex.has(g.threadId)) return this.titleIndex.get(g.threadId);
+      if (g.isSubagent) {
+        const shortPath = (g.agentPath || '').replace(/^\/root\//, '');
+        const label = [g.agentNickname, shortPath].filter(Boolean).join(' · ');
+        if (label) return label;
+      }
+      if (g.parentThreadId && this.titleIndex.has(g.parentThreadId)) {
+        const pTitle = this.titleIndex.get(g.parentThreadId);
+        return g.agentNickname ? `${g.agentNickname} · ${pTitle}` : pTitle;
+      }
+      if (g.folderName) return `${g.folderName} · ${(g.threadId || '').slice(0, 6) || '会话'}`;
+      return g.threadId ? g.threadId.slice(0, 8) : path.basename(g.primary.filename, '.jsonl').slice(-12);
+    };
+
+    const dedupResponses = new Map();
+    const globalDailyMap = new Map(); // date -> { tokens, billable, requests, costUsd, cacheSavedUsd }
+    const dailyMap = new Map(); // date -> { tokens, billable, requests, costUsd, cacheSavedUsd, byModel: Map }
+    const modelMap = new Map(); // model -> usage + requests + cost + ttfts + speeds
+    let latestSessionQuota = null;
+    let todayCostUsd = 0, todayCacheSavedUsd = 0, todayRequests = 0;
+
+    // Scope 'current' covers active main session + all its spawned subagents (or solo subagent if locked/orphan)
+    const targetGroups = this.scope === 'current'
+      ? (blankUiSession
+          ? []
+          : (activeGroup
+              ? (soloSubagent ? [activeGroup] : [...(activeMainGroup ? [activeMainGroup] : [activeGroup]), ...activeSubagentsRaw])
+              : []))
+      : threadGroups;
+    const todayKey = localDay(nowMs);
+    const todayUsage = emptyUsage();
+    const ensureGlobalDay = day => {
+      let gb = globalDailyMap.get(day);
+      if (!gb) {
+        gb = { tokens: 0, billable: 0, input: 0, cached: 0, requests: 0, costUsd: 0, cacheSavedUsd: 0 };
+        globalDailyMap.set(day, gb);
+      }
+      return gb;
+    };
+
+    const sessionQuotaBundle = collectSessionQuotaBundle(allParsers, nowMs);
+    for (const g of threadGroups) {
+      if (g.responses.size > 0) {
+        for (const [k, r] of g.responses) dedupResponses.set(k, r);
+      }
+      if (g.hasUnreconciledLegacy) {
+        // Unreconciled legacy ledger adds cleanly alongside any subsequent modern responses without erasing prior legacy turns
+        const lp = g.canonicalLegacyParser || g.primary;
+        const useModelMap = lp.dailyLegacyModels.size > 0;
+        const dayEntries = useModelMap
+          ? [...lp.dailyLegacyModels.entries()].map(([dmKey, u]) => { const [d, m] = dmKey.split('\u001f'); return [d, m, u, dmKey]; })
+          : [...lp.dailyLegacy.entries()].map(([d, u]) => [d, g.model || lp.model || 'Codex', u, d]);
+        const fallbackShare = dayEntries.length ? Math.max(1, Math.round((lp.legacyRequestCount || lp.turnHistory.length || 1) / dayEntries.length)) : 1;
+        for (const [d, mName, u, reqKey] of dayEntries) {
+          const reqCount = useModelMap
+            ? (lp.legacyDailyModelRequests.get(reqKey) || fallbackShare)
+            : (lp.legacyDailyRequests.get(d) || fallbackShare);
+          const est = estimateUsageCost(u, mName);
+          const gb = ensureGlobalDay(d);
+          gb.tokens += u.total_tokens;
+          gb.billable += Math.max(0, u.total_tokens - (u.cached_input_tokens || 0));
+          gb.input += u.input_tokens || 0;
+          gb.cached += u.cached_input_tokens || 0;
+          gb.requests += reqCount;
+          gb.costUsd += est.costUsd;
+          gb.cacheSavedUsd += est.cacheSavedUsd;
+          if (d === todayKey) {
+            addUsage(todayUsage, u);
+            todayCostUsd += est.costUsd;
+            todayCacheSavedUsd += est.cacheSavedUsd;
+            todayRequests += reqCount;
+          }
+        }
+      }
+    }
+    for (const r of dedupResponses.values()) {
+      const est = estimateUsageCost(r.usage, r.model);
+      if (r.day) {
+        const gb = ensureGlobalDay(r.day);
+        gb.tokens += r.usage.total_tokens;
+        gb.billable += Math.max(0, r.usage.total_tokens - (r.usage.cached_input_tokens || 0));
+        gb.input += r.usage.input_tokens || 0;
+        gb.cached += r.usage.cached_input_tokens || 0;
+        gb.requests += 1;
+        gb.costUsd += est.costUsd;
+        gb.cacheSavedUsd += est.cacheSavedUsd;
+      }
+      if (r.day === todayKey) {
+        addUsage(todayUsage, r.usage);
+        todayCostUsd += est.costUsd;
+        todayCacheSavedUsd += est.cacheSavedUsd;
+        todayRequests += 1;
+      }
+    }
+
+    const ensureModelBucket = name => {
+      let mb = modelMap.get(name);
+      if (!mb) {
+        mb = {
+          model: name,
+          ...emptyUsage(),
+          requests: 0,
+          costUsd: 0,
+          cacheSavedUsd: 0,
+          _ttfts: [],
+          _ttftSum: 0,
+          _ttftCount: 0,
+          _speedSum: 0,
+          _speedCount: 0,
+          _peakSpeed: 0
+        };
+        modelMap.set(name, mb);
+      }
+      return mb;
+    };
+    const ensureDayBucket = day => {
+      let db = dailyMap.get(day);
+      if (!db) {
+        db = { tokens: 0, billable: 0, input: 0, cached: 0, requests: 0, costUsd: 0, cacheSavedUsd: 0, byModel: new Map() };
+        dailyMap.set(day, db);
+      }
+      return db;
+    };
+
+    const scopedResponses = new Map();
+    const allToolEvents = [];
+    const hourlyBuckets = Array.from({ length: 24 }, (_, hour) => ({ hour, tokens: 0, billable: 0, requests: 0, costUsd: 0 }));
+    for (const g of targetGroups) {
+      for (const p of g.parsers) {
+        for (const tc of p.toolHistory) allToolEvents.push(tc);
+      }
+      if (g.responses.size > 0) {
+        // Modern sessions aggregate speed & TTFT strictly ONCE from deduplicated scopedResponses (never double-weight turnHistory)
+        for (const [k, r] of g.responses) scopedResponses.set(k, r);
+      }
+      if (g.hasUnreconciledLegacy) {
+        const lp = g.canonicalLegacyParser || g.primary;
+        const useModelMap = lp.dailyLegacyModels.size > 0;
+        const dayEntries = useModelMap
+          ? [...lp.dailyLegacyModels.entries()].map(([dmKey, u]) => { const [d, m] = dmKey.split('\u001f'); return [d, m, u, dmKey]; })
+          : [...lp.dailyLegacy.entries()].map(([d, u]) => [d, g.model || lp.model || 'Codex', u, d]);
+        const fallbackShare = dayEntries.length ? Math.max(1, Math.round((lp.legacyRequestCount || lp.turnHistory.length || 1) / dayEntries.length)) : 1;
+        for (const [d, mName, u, reqKey] of dayEntries) {
+          const reqCount = useModelMap
+            ? (lp.legacyDailyModelRequests.get(reqKey) || fallbackShare)
+            : (lp.legacyDailyRequests.get(d) || fallbackShare);
+          const est = estimateUsageCost(u, mName);
+          const entry = ensureDayBucket(d);
+          entry.tokens += u.total_tokens;
+          entry.billable += Math.max(0, u.total_tokens - (u.cached_input_tokens || 0));
+          entry.input += u.input_tokens || 0;
+          entry.cached += u.cached_input_tokens || 0;
+          entry.requests += reqCount;
+          entry.costUsd += est.costUsd;
+          entry.cacheSavedUsd += est.cacheSavedUsd;
+          entry.byModel.set(mName, (entry.byModel.get(mName) || 0) + u.total_tokens);
+          const mb = ensureModelBucket(mName);
+          addUsage(mb, u);
+          mb.costUsd += est.costUsd;
+          mb.cacheSavedUsd += est.cacheSavedUsd;
+        }
+        if (lp.legacyHourly.size > 0 || lp.legacyModelStats.size > 0) {
+          for (const [hr, lhb] of lp.legacyHourly.entries()) {
+            const idx = Number(hr);
+            if (!Number.isInteger(idx) || idx < 0 || idx > 23) continue;
+            const hb = hourlyBuckets[idx];
+            hb.tokens += lhb.tokens || 0;
+            hb.billable += lhb.billable || 0;
+            hb.requests += lhb.requests || 0;
+            hb.costUsd += lhb.costUsd || 0;
+          }
+          for (const [mName, lms] of lp.legacyModelStats.entries()) {
+            const mb = ensureModelBucket(mName);
+            mb.requests += lms.requests || 0;
+            mb._speedSum += lms.speedSum || 0;
+            mb._speedCount += lms.speedCount || 0;
+            if ((lms.peakSpeed || 0) > mb._peakSpeed) mb._peakSpeed = lms.peakSpeed;
+            mb._ttftSum += lms.ttftSum || 0;
+            mb._ttftCount += lms.ttftCount || 0;
+            if (Array.isArray(lms.ttfts)) {
+              for (const tv of lms.ttfts) mb._ttfts.push(tv);
+            }
+          }
+        } else {
+          const fallbackModel = g.model || lp.model || 'Codex';
+          for (const th of lp.turnHistory) {
+            const mb = ensureModelBucket(th.model || fallbackModel);
+            mb.requests += 1;
+            const tsMs = th.timestamp ? Date.parse(th.timestamp) : NaN;
+            if (Number.isFinite(tsMs)) {
+              const hb = hourlyBuckets[new Date(tsMs).getHours()];
+              hb.tokens += th.tokens || 0;
+              hb.billable += th.billableTokens ?? Math.max(0, (th.tokens || 0) - (th.cachedTokens || 0));
+              hb.requests += 1;
+              hb.costUsd += th.costUsd || 0;
+            }
+            if (Number.isFinite(th.firstTokenMs) && th.firstTokenMs >= 0 && th.firstTokenMs < 120000) {
+              mb._ttftSum += th.firstTokenMs;
+              mb._ttftCount += 1;
+              mb._ttfts.push(th.firstTokenMs);
+            }
+            if (Number.isFinite(th.speed) && th.speed >= 1.2) {
+              mb._speedSum += th.speed;
+              mb._speedCount += 1;
+              if (th.speed > mb._peakSpeed) mb._peakSpeed = th.speed;
+            }
+          }
+        }
+      }
+    }
+    for (const r of scopedResponses.values()) {
+      const est = estimateUsageCost(r.usage, r.model);
+      const rBill = Math.max(0, r.usage.total_tokens - (r.usage.cached_input_tokens || 0));
+      if (r.day) {
+        const entry = ensureDayBucket(r.day);
+        entry.tokens += r.usage.total_tokens;
+        entry.billable += rBill;
+        entry.input += r.usage.input_tokens || 0;
+        entry.cached += r.usage.cached_input_tokens || 0;
+        entry.requests += 1;
+        entry.costUsd += est.costUsd;
+        entry.cacheSavedUsd += est.cacheSavedUsd;
+        entry.byModel.set(r.model, (entry.byModel.get(r.model) || 0) + r.usage.total_tokens);
+      }
+      const tsMs = Number.isFinite(r.tsMs) ? r.tsMs : (r.timestamp ? Date.parse(r.timestamp) : NaN);
+      if (Number.isFinite(tsMs)) {
+        const hb = hourlyBuckets[new Date(tsMs).getHours()];
+        hb.tokens += r.usage.total_tokens;
+        hb.billable += rBill;
+        hb.requests += 1;
+        hb.costUsd += est.costUsd;
+      }
+      const mb = ensureModelBucket(r.model);
+      addUsage(mb, r.usage);
+      mb.requests += 1;
+      mb.costUsd += est.costUsd;
+      mb.cacheSavedUsd += est.cacheSavedUsd;
+      if (Number.isFinite(r.firstTokenMs) && r.firstTokenMs >= 0) {
+        mb._ttftSum += r.firstTokenMs;
+        mb._ttftCount += 1;
+        mb._ttfts.push(r.firstTokenMs);
+      }
+      if (Number.isFinite(r.speed) && r.speed > 0.5) {
+        mb._speedSum += r.speed;
+        mb._speedCount += 1;
+        if (r.speed > mb._peakSpeed) mb._peakSpeed = r.speed;
+      }
+    }
+
+    let maxHourTok = 0;
+    for (const h of hourlyBuckets) {
+      if (h.tokens > maxHourTok) maxHourTok = h.tokens;
+    }
+    let peakHour = -1;
+    const hourly24 = hourlyBuckets.map(h => {
+      if (h.tokens > 0 && (peakHour < 0 || h.tokens > hourlyBuckets[peakHour].tokens)) peakHour = h.hour;
+      return {
+        hour: h.hour,
+        tokens: h.tokens,
+        billableTokens: h.billable,
+        requests: h.requests,
+        costUsd: Math.round(h.costUsd * 1000) / 1000,
+        level: h.tokens > 0 && maxHourTok > 0 ? Math.min(4, Math.ceil((h.tokens / maxHourTok) * 4)) : 0
+      };
+    });
+
+    // Aggregate Workspace / Project Compute Distribution keyed by normalized full cwd (never merge distinct paths with same folder basename)
+    const projectMap = new Map();
+    for (const g of threadGroups) {
+      const name = g.folderName || (g.cwd ? path.basename(g.cwd) : '') || '默认工作区';
+      const normCwd = g.cwd ? path.resolve(g.cwd).replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase() : '';
+      const key = normCwd ? `cwd:${normCwd}` : `name:${name.toLowerCase()}`;
+      let pb = projectMap.get(key);
+      if (!pb) {
+        pb = { name, cwd: g.cwd || '', sessions: 0, subagents: 0, tokens: 0, costUsd: 0, cacheSavedUsd: 0, updatedAt: 0, status: 'idle' };
+        projectMap.set(key, pb);
+      }
+      if (g.isSubagent) pb.subagents += 1;
+      else pb.sessions += 1;
+      pb.tokens += g.tokens || 0;
+      pb.costUsd += g.costUsd || 0;
+      pb.cacheSavedUsd += g.cacheSavedUsd || 0;
+      if ((STATUS_PRIO[g.status] || 0) > (STATUS_PRIO[pb.status] || 0)) pb.status = g.status;
+      if (g.updatedAt > pb.updatedAt) {
+        pb.updatedAt = g.updatedAt;
+        if (g.cwd) pb.cwd = g.cwd;
+      }
+    }
+    const projectArr = [...projectMap.values()].sort((a, b) => (b.tokens - a.tokens) || (b.updatedAt - a.updatedAt));
+    const totalProjTok = projectArr.reduce((s, x) => s + x.tokens, 0) || 1;
+    const projects = projectArr.slice(0, 12).map(pr => ({
+      name: pr.name,
+      cwd: pr.cwd,
+      sessions: pr.sessions || (pr.subagents > 0 ? 1 : 0),
+      subagents: pr.subagents,
+      tokens: pr.tokens,
+      costUsd: Math.round(pr.costUsd * 1000) / 1000,
+      cacheSavedUsd: Math.round(pr.cacheSavedUsd * 1000) / 1000,
+      sharePercent: Math.round((pr.tokens / totalProjTok) * 1000) / 10,
+      updatedAt: pr.updatedAt,
+      status: pr.status
+    }));
+
+    const buildDays = len => {
+      const end = new Date(nowMs); end.setHours(12, 0, 0, 0);
+      const rows = [];
+      let maxVal = 0;
+      for (let i = len - 1; i >= 0; i--) {
+        const d = new Date(end); d.setDate(d.getDate() - i);
+        const iso = localDay(d.getTime());
+        const hit = dailyMap.get(iso);
+        const tokens = hit ? hit.tokens : 0;
+        const billableTokens = hit ? hit.billable : 0;
+        const inputTokensDay = hit ? (hit.input || 0) : 0;
+        const cachedTokensDay = hit ? (hit.cached || 0) : 0;
+        const cacheRate = inputTokensDay > 0 ? Math.round((cachedTokensDay / inputTokensDay) * 1000) / 10 : 0;
+        const requests = hit ? hit.requests : 0;
+        const costUsd = hit ? Math.round(hit.costUsd * 1000) / 1000 : 0;
+        if (tokens > maxVal) maxVal = tokens;
+        const byModel = hit ? [...hit.byModel.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([model, t]) => ({ model, tokens: t })) : [];
+        rows.push({ date: iso, tokens, billableTokens, cacheRate, requests, costUsd, byModel });
+      }
+      return rows.map(r => ({ ...r, level: r.tokens > 0 && maxVal > 0 ? Math.min(4, Math.ceil((r.tokens / maxVal) * 4)) : 0 }));
+    };
+
+    const buildWeeklyCycles = (quotaObj, count = 6) => {
+      // Only an explicit unexpired 7-day (10080min) weekly window anchors 6-week cycles on [resetDay - 7, resetDay);
+      // otherwise use fixed Monday-Sunday calendar natural weeks.
+      const ww = quotaObj?.windows?.find(w => !w.expired && w.minutes === 10080 && Number.isFinite(w.resetsAt) && w.resetsAt > nowMs) || null;
+      const anchorEnd = new Date(nowMs);
+      anchorEnd.setHours(12, 0, 0, 0);
+      if (ww) {
+        const resetDay = new Date(ww.resetsAt);
+        resetDay.setHours(12, 0, 0, 0);
+        // Half-open [resetDay - 7, resetDay) -> inclusive end day is resetDay - 1
+        anchorEnd.setTime(resetDay.getTime());
+        anchorEnd.setDate(anchorEnd.getDate() - 1);
+      } else {
+        // Calendar natural week: Monday..Sunday
+        const dow = anchorEnd.getDay();
+        const daysToSunday = dow === 0 ? 0 : (7 - dow);
+        anchorEnd.setDate(anchorEnd.getDate() + daysToSunday);
+      }
+      const cycles = [];
+      const fmtMD = dt => `${String(dt.getMonth() + 1).padStart(2, '0')}/${String(dt.getDate()).padStart(2, '0')}`;
+      for (let c = count - 1; c >= 0; c--) {
+        const endD = new Date(anchorEnd);
+        endD.setDate(endD.getDate() - c * 7);
+        const startD = new Date(endD);
+        startD.setDate(startD.getDate() - 6);
+        let tokens = 0, billableTokens = 0, inputSum = 0, cachedSum = 0, requests = 0, costUsd = 0, cacheSavedUsd = 0;
+        for (let k = 0; k < 7; k++) {
+          const cur = new Date(startD);
+          cur.setDate(startD.getDate() + k);
+          const gb = globalDailyMap.get(localDay(cur.getTime()));
+          if (gb) {
+            tokens += gb.tokens;
+            billableTokens += gb.billable;
+            inputSum += gb.input || 0;
+            cachedSum += gb.cached || 0;
+            requests += gb.requests;
+            costUsd += gb.costUsd;
+            cacheSavedUsd += gb.cacheSavedUsd;
+          }
+        }
+        cycles.push({
+          label: c === 0 ? '本周' : (c === 1 ? '上周' : `-${c}周`),
+          rangeLabel: `${fmtMD(startD)}–${fmtMD(endD)}`,
+          tokens,
+          billableTokens,
+          cacheRate: inputSum > 0 ? Math.round((cachedSum / inputSum) * 1000) / 10 : 0,
+          requests,
+          costUsd: Math.round(costUsd * 1000) / 1000,
+          cacheSavedUsd: Math.round(cacheSavedUsd * 1000) / 1000,
+          isCurrent: c === 0
+        });
+      }
+      return cycles;
+    };
+
+    const models = [...modelMap.values()].sort((a, b) => b.total_tokens - a.total_tokens);
+    const totalScoped = models.reduce((s, m) => s + m.total_tokens, 0) || 1;
+    const modelRows = models.map(({ _ttfts, _ttftSum, _ttftCount, _speedSum, _speedCount, _peakSpeed, ...m }) => {
+      const sortedTtfts = _ttfts.length ? _ttfts.slice().sort((a, b) => a - b) : null;
+      return {
+        ...m,
+        costUsd: Math.round(m.costUsd * 1000) / 1000,
+        cacheSavedUsd: Math.round(m.cacheSavedUsd * 1000) / 1000,
+        cacheRate: m.input_tokens > 0 ? Math.round((m.cached_input_tokens / m.input_tokens) * 1000) / 10 : 0,
+        sharePercent: Math.round((m.total_tokens / totalScoped) * 1000) / 10,
+        avgTtftMs: _ttftCount > 0 ? Math.round(_ttftSum / _ttftCount) : null,
+        p50TtftMs: sortedTtfts ? percentileFromSorted(sortedTtfts, 0.5) : null,
+        p90TtftMs: sortedTtfts ? percentileFromSorted(sortedTtfts, 0.9) : null,
+        avgSpeed: _speedCount > 0 ? Math.round((_speedSum / _speedCount) * 10) / 10 : 0,
+        peakSpeed: _speedCount > 0 ? Math.round(_peakSpeed * 10) / 10 : 0
+      };
+    });
+
+    const reqRows = [...scopedResponses.values()]
+      .sort((a, b) => Date.parse(b.timestamp || 0) - Date.parse(a.timestamp || 0))
+      .slice(0, 80)
+      .map(r => {
+        const est = estimateUsageCost(r.usage, r.model);
+        return {
+          timestamp: r.timestamp,
+          model: r.model,
+          total: r.usage.total_tokens,
+          input: r.usage.input_tokens,
+          cached: r.usage.cached_input_tokens,
+          output: r.usage.output_tokens,
+          reasoning: r.usage.reasoning_output_tokens,
+          cacheRate: Math.round(r.cacheRate * 10) / 10,
+          firstTokenMs: r.firstTokenMs,
+          durationMs: r.durationMs,
+          speed: Math.round(r.speed * 10) / 10,
+          costUsd: est.costUsd,
+          cacheSavedUsd: est.cacheSavedUsd,
+          compacted: Boolean(r.compacted)
+        };
+      });
+
+    // Aggregate Tool Call Ledger
+    const toolBuckets = new Map();
+    let errorToolCalls = 0;
+    for (const tc of allToolEvents) {
+      if (!tc.ok) errorToolCalls += 1;
+      const tb = toolBuckets.get(tc.name) || { name: tc.name, kind: tc.kind, count: 0, errors: 0, totalMs: 0, timedCount: 0 };
+      tb.count += 1;
+      if (!tc.ok) tb.errors += 1;
+      if (Number.isFinite(tc.durationMs)) { tb.totalMs += tc.durationMs; tb.timedCount += 1; }
+      toolBuckets.set(tc.name, tb);
+    }
+    const toolsByName = [...toolBuckets.values()]
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 24)
+      .map(t => ({
+        name: t.name,
+        kind: t.kind,
+        count: t.count,
+        errors: t.errors,
+        avgMs: t.timedCount > 0 ? Math.round(t.totalMs / t.timedCount) : null,
+        totalMs: t.totalMs
+      }));
+    const recentTools = allToolEvents
+      .slice()
+      .sort((a, b) => Date.parse(b.timestamp || 0) - Date.parse(a.timestamp || 0))
+      .slice(0, 60);
+    const errorHotspots = toolsByName
+      .filter(t => t.errors > 0)
+      .sort((a, b) => (b.errors - a.errors) || (b.count - a.count))
+      .slice(0, 5)
+      .map(t => ({
+        name: t.name,
+        count: t.count,
+        errors: t.errors,
+        errorRate: Math.round((t.errors / Math.max(1, t.count)) * 100),
+        avgMs: t.avgMs
+      }));
+    const slowHotspots = toolsByName
+      .filter(t => Number.isFinite(t.avgMs) && t.avgMs > 0)
+      .sort((a, b) => b.avgMs - a.avgMs)
+      .slice(0, 5)
+      .map(t => ({
+        name: t.name,
+        count: t.count,
+        errors: t.errors,
+        avgMs: t.avgMs
+      }));
+
+    const serializeSubagentItem = sg => ({
+      threadId: sg.threadId,
+      parentThreadId: sg.parentThreadId,
+      nickname: sg.agentNickname || (sg.threadId ? sg.threadId.slice(0, 8) : 'Agent'),
+      agentPath: sg.agentPath || '',
+      shortPath: (sg.agentPath || '').replace(/^\/root\//, '') || sg.agentNickname || 'subagent',
+      agentRole: sg.agentRole || '',
+      depth: sg.depth || 1,
+      model: sg.model || sg.primary.model || 'Codex',
+      status: sg.status,
+      activePhase: sg.primary.activePhase || 'idle',
+      activeToolName: sg.primary.activeTurn ? (sg.primary.lastToolName || '') : '',
+      waitingForInput: sg.status === 'waiting',
+      contextPercent: sg.contextPercent,
+      contextUsed: sg.primary.contextUsed || 0,
+      contextWindow: sg.primary.contextWindow || 258400,
+      tokens: sg.tokens,
+      billableTokens: sg.billableTokens,
+      cachedTokens: sg.cachedTokens,
+      costUsd: Math.round(sg.costUsd * 1000) / 1000,
+      cacheSavedUsd: Math.round(sg.cacheSavedUsd * 1000) / 1000,
+      cacheHitRate: sg.cacheHitRate || 0,
+      latestCacheRate: sg.latestCacheRate ?? (sg.cacheHitRate || 0),
+      toolCalls: sg.toolCalls,
+      errorCalls: sg.errorCalls,
+      recentTools: sg.recentTools,
+      startedAt: sg.startedAt || 0,
+      updatedAt: sg.updatedAt,
+      durationMs: (sg.startedAt && sg.updatedAt > sg.startedAt) ? (sg.updatedAt - sg.startedAt) : null
+    });
+
+    // Build Hierarchical Main Sessions Directory (subagents grouped cleanly under their parent thread)
+    const sessionsList = mainGroups.slice(0, 60).map(g => {
+      const kids = (g.threadId ? (childrenByRoot.get(g.threadId) || []) : []).slice()
+        .sort((a, b) => (STATUS_PRIO[b.status] - STATUS_PRIO[a.status]) || (b.updatedAt - a.updatedAt));
+      const subTokens = kids.reduce((s, c) => s + c.tokens, 0);
+      const subInput = kids.reduce((s, c) => s + (c.inputTokens || 0), 0);
+      const subCached = kids.reduce((s, c) => s + (c.cachedTokens || 0), 0);
+      const combInput = (g.inputTokens || 0) + subInput;
+      const combCached = (g.cachedTokens || 0) + subCached;
+      const combCacheRate = combInput > 0 ? Math.round((combCached / combInput) * 1000) / 10 : 0;
+      const subCost = kids.reduce((s, c) => s + c.costUsd, 0);
+      const subSaved = kids.reduce((s, c) => s + c.cacheSavedUsd, 0);
+      const activeSubCount = kids.filter(c => c.status === 'running' || c.status === 'waiting').length;
+      const waitingSubCount = kids.filter(c => c.status === 'waiting').length;
+      const runningSubCount = kids.filter(c => c.status === 'running').length;
+      const errSubCount = kids.filter(c => c.status === 'error').length;
+      const doneSubCount = kids.filter(c => c.status === 'completed').length;
+      const effWaiting = Boolean(g.status === 'waiting' || waitingSubCount > 0);
+      const effStatus = effWaiting ? 'waiting'
+        : (g.status === 'running' || runningSubCount > 0) ? 'running'
+        : (g.status === 'error' || (g.status === 'idle' && errSubCount > 0)) ? 'error'
+        : (g.status === 'completed' || (g.status === 'idle' && doneSubCount > 0)) ? 'completed'
+        : 'idle';
+      const liveKid = kids.find(c => c.status === 'waiting' || c.status === 'running') || null;
+      return {
+        threadId: g.threadId,
+        title: resolveGroupTitle(g),
+        folderName: g.folderName || '',
+        model: g.model || g.primary.model || 'Codex',
+        updatedAt: kids.reduce((mx, c) => Math.max(mx, c.updatedAt || 0), g.updatedAt),
+        totalTokens: g.tokens + subTokens,
+        mainTokens: g.tokens,
+        subagentTokens: subTokens,
+        costUsd: Math.round((g.costUsd + subCost) * 1000) / 1000,
+        mainCostUsd: Math.round(g.costUsd * 1000) / 1000,
+        subagentCostUsd: Math.round(subCost * 1000) / 1000,
+        cacheSavedUsd: Math.round((g.cacheSavedUsd + subSaved) * 1000) / 1000,
+        cacheHitRate: combCacheRate,
+        mainCacheRate: g.cacheHitRate || 0,
+        latestCacheRate: g.latestCacheRate ?? (g.cacheHitRate || 0),
+        turnCount: g.turnCount,
+        toolCalls: g.toolCalls,
+        subagentCount: kids.length,
+        activeSubagentCount: activeSubCount,
+        subagents: kids.slice(0, 20).map(serializeSubagentItem),
+        status: effStatus,
+        activePhase: g.primary.activePhase || 'idle',
+        activeToolName: g.primary.activeTurn ? (g.primary.lastToolName || '') : (liveKid?.primary?.lastToolName || ''),
+        activeTurnStartedAt: g.primary.activeTurn ? (g.primary.turnStartAt || g.startedAt || null) : (liveKid?.primary?.turnStartAt || liveKid?.startedAt || null),
+        waitingForInput: effWaiting,
+        hasError: effStatus === 'error'
+      };
+    });
+
+    // Build Current Turn Live Steps for In-Conversation & Right Floating Progress Card
+    const activeWaiting = isWaitingEffective(active);
+    const rawTurnSteps = Array.isArray(active?.turnTools) ? active.turnTools.map(x => ({
+      label: x.label, name: x.name, kind: x.kind, status: x.status, durationMs: x.durationMs
+    })) : [];
+    const hasActiveToolStep = rawTurnSteps.some(x => x.status === 'active');
+    if (active?.activeTurn && !hasActiveToolStep) {
+      const ph = active.activePhase;
+      rawTurnSteps.push({
+        label: activeWaiting ? '等待操作确认…' : ph === 'generating' ? '正在流式生成回复' : '深度分析与推理规划',
+        name: ph,
+        kind: 'Phase',
+        status: activeWaiting ? 'waiting' : 'active',
+        durationMs: null
+      });
+    }
+    const stepItems = rawTurnSteps.slice(-6);
+    const doneSteps = stepItems.filter(x => x.status === 'done').length;
+    const totalSteps = stepItems.length;
+    const stepPct = totalSteps > 0
+      ? (active?.activeTurn ? Math.min(95, Math.max(15, Math.round(((doneSteps + 0.5) / totalSteps) * 100))) : 100)
+      : (active?.activeTurn ? 28 : 0);
+    const turnSteps = {
+      items: stepItems,
+      doneCount: doneSteps,
+      totalCount: totalSteps,
+      progressPercent: stepPct,
+      waitingForInput: activeWaiting
+    };
+
+    const ctxWin = active?.contextWindow || 258400;
+    const ctxUsed = active?.contextUsed || 0;
+    const ctxPct = Math.min(100, Math.round((ctxUsed / ctxWin) * 1000) / 10);
+    const ctxHealth = computeContextHealth(active, ctxPct, ctxWin);
+
+    // Per-window freshness merge by plan/pool/window/reset cycle; preserve unexpired official windows & entitlements on matching plan
+    const activeQuota = mergeQuotaSnapshots(this.officialQuota, sessionQuotaBundle, nowMs);
+
+    // Combine active main session + its subagents cleanly (unless solo subagent)
+    const activeSubItems = activeSubagentsRaw.map(serializeSubagentItem);
+    const subRunning = activeSubagentsRaw.filter(g => g.status === 'running').length;
+    const subWaiting = activeSubagentsRaw.filter(g => g.status === 'waiting').length;
+    const subErrors = activeSubagentsRaw.filter(g => g.status !== 'running' && g.status !== 'waiting' && (g.status === 'error' || g.errorCalls > 0)).length;
+    const subDone = Math.max(0, activeSubagentsRaw.length - subRunning - subWaiting - subErrors);
+    const subTokSum = activeSubagentsRaw.reduce((s, g) => s + g.tokens, 0);
+    const subBillSum = activeSubagentsRaw.reduce((s, g) => s + g.billableTokens, 0);
+    const subInputSum = activeSubagentsRaw.reduce((s, g) => s + (g.inputTokens || 0), 0);
+    const subCachedSum = activeSubagentsRaw.reduce((s, g) => s + (g.cachedTokens || 0), 0);
+    const subCostSum = activeSubagentsRaw.reduce((s, g) => s + g.costUsd, 0);
+    const subSavedSum = activeSubagentsRaw.reduce((s, g) => s + g.cacheSavedUsd, 0);
+    const subReqSum = activeSubagentsRaw.reduce((s, g) => s + g.turnCount, 0);
+
+    const mainTokens = activeGroup?.tokens || 0;
+    const mainBillable = activeGroup?.billableTokens || 0;
+    const mainInputTokens = activeGroup?.inputTokens || 0;
+    const mainCachedTokens = activeGroup?.cachedTokens || 0;
+    const mainCostUsd = activeGroup?.costUsd || 0;
+    const mainSavedUsd = activeGroup?.cacheSavedUsd || 0;
+    const mainReqs = activeGroup?.turnCount || 0;
+    const includeSubs = Boolean(activeGroup && !soloSubagent);
+    const sessTotalTokens = mainTokens + (includeSubs ? subTokSum : 0);
+    const sessBillableTokens = mainBillable + (includeSubs ? subBillSum : 0);
+    const sessInputTokens = mainInputTokens + (includeSubs ? subInputSum : 0);
+    const sessCachedTokens = mainCachedTokens + (includeSubs ? subCachedSum : 0);
+    const sessCostUsd = mainCostUsd + (includeSubs ? subCostSum : 0);
+    const sessSavedUsd = mainSavedUsd + (includeSubs ? subSavedSum : 0);
+    const sessRequests = mainReqs + (includeSubs ? subReqSum : 0);
+    const mainCacheRate = mainInputTokens > 0 ? Math.round((mainCachedTokens / mainInputTokens) * 1000) / 10 : 0;
+    const subagentCacheRate = subInputSum > 0 ? Math.round((subCachedSum / subInputSum) * 1000) / 10 : 0;
+    const sessionCacheRate = sessInputTokens > 0 ? Math.round((sessCachedTokens / sessInputTokens) * 1000) / 10 : 0;
+    const latestCacheRate = activeGroup ? (activeGroup.latestCacheRate ?? mainCacheRate) : 0;
+
+    const gitInfo = (!blankUiSession && activeGroup?.cwd)
+      ? readGitStatusCached(activeGroup.cwd, this.gitCache, this.gitInFlight, () => {
+          if (!this.stopped) this.emit('update', this.snapshot());
+        })
+      : null;
+
+    // Cross-session parallel background tasks (other main sessions running/waiting/errored/recently completed)
+    const activeMainId = activeMainGroup?.threadId || activeGroup?.threadId || null;
+    const bgPrio = { waiting: 4, running: 3, error: 2, completed: 1, idle: 0 };
+    const bgItems = sessionsList
+      .filter(it => it.threadId && it.threadId !== activeMainId && (it.status === 'waiting' || it.status === 'running' || it.status === 'error' || it.status === 'completed'))
+      .sort((a, b) => (bgPrio[b.status] - bgPrio[a.status]) || ((b.updatedAt || 0) - (a.updatedAt || 0)))
+      .slice(0, 8)
+      .map(it => ({
+        threadId: it.threadId,
+        title: it.title,
+        folderName: it.folderName || '',
+        status: it.status,
+        activePhase: it.activePhase || 'idle',
+        activeToolName: it.activeToolName || '',
+        waitingForInput: Boolean(it.waitingForInput),
+        activeSubagentCount: it.activeSubagentCount || 0,
+        activeTurnStartedAt: it.activeTurnStartedAt || null,
+        updatedAt: it.updatedAt || 0
+      }));
+    const backgroundTasks = {
+      runningCount: bgItems.filter(x => x.status === 'running').length,
+      waitingCount: bgItems.filter(x => x.status === 'waiting').length,
+      errorCount: bgItems.filter(x => x.status === 'error').length,
+      completedCount: bgItems.filter(x => x.status === 'completed').length,
+      liveCount: bgItems.filter(x => x.status === 'running' || x.status === 'waiting').length,
+      items: bgItems
+    };
+
+    // Scope-invariant global career telemetry for companion progression & monotonic honors
+    let careerActiveDays = 0;
+    for (const gb of globalDailyMap.values()) {
+      if ((gb.tokens || 0) > 0 || (gb.requests || 0) > 0) careerActiveDays += 1;
+    }
+    let careerStreak = 0;
+    for (let i = 0; i < 365; i++) {
+      const k = localDay(nowMs - i * 86400000);
+      const gb = globalDailyMap.get(k);
+      const has = Boolean(gb && ((gb.tokens || 0) > 0 || (gb.requests || 0) > 0));
+      if (has) careerStreak += 1;
+      else if (i === 0) continue;
+      else break;
+    }
+    let careerSavedUsd = 0, careerToolCalls = 0, careerCompactions = 0, careerNightReqs = 0, careerPeakSpeed = 0, careerBestCache = 0;
+    for (const g of threadGroups) {
+      careerSavedUsd += g.cacheSavedUsd || 0;
+      careerToolCalls += g.toolCalls || 0;
+      careerCompactions += g.compactions || 0;
+      if ((g.inputTokens || 0) >= 20000 && (g.cacheHitRate || 0) > careerBestCache) careerBestCache = g.cacheHitRate;
+      if (g.responses.size > 0) {
+        for (const r of g.responses.values()) {
+          const tsMs = Number.isFinite(r.tsMs) ? r.tsMs : (r.timestamp ? Date.parse(r.timestamp) : NaN);
+          if (Number.isFinite(tsMs)) {
+            const h = new Date(tsMs).getHours();
+            if (h >= 0 && h < 5) careerNightReqs += 1;
+          }
+          if (Number.isFinite(r.speed) && r.speed >= 1.2 && r.speed < 500 && r.speed > careerPeakSpeed) {
+            careerPeakSpeed = r.speed;
+          }
+        }
+      }
+      if (g.hasUnreconciledLegacy) {
+        const lp = g.canonicalLegacyParser || g.primary;
+        if (lp.legacyNightRequests > 0) {
+          careerNightReqs += lp.legacyNightRequests;
+        } else if (g.responses.size === 0) {
+          for (const th of lp.turnHistory) {
+            if (th.timestamp) {
+              const tsMs = Date.parse(th.timestamp);
+              if (Number.isFinite(tsMs)) {
+                const h = new Date(tsMs).getHours();
+                if (h >= 0 && h < 5) careerNightReqs += 1;
+              }
+            }
+          }
+        }
+        if (Number.isFinite(lp.legacyPeakSpeed) && lp.legacyPeakSpeed >= 1.2 && lp.legacyPeakSpeed < 500 && lp.legacyPeakSpeed > careerPeakSpeed) {
+          careerPeakSpeed = lp.legacyPeakSpeed;
+        }
+        if (g.responses.size === 0) {
+          for (const th of lp.turnHistory) {
+            if (Number.isFinite(th.speed) && th.speed >= 1.2 && th.speed < 500 && th.speed > careerPeakSpeed) {
+              careerPeakSpeed = th.speed;
+            }
+          }
+        }
+      }
+    }
+    const career = {
+      activeDays: careerActiveDays,
+      streakDays: careerStreak,
+      totalCacheSavedUsd: Math.round(careerSavedUsd * 100) / 100,
+      totalSessions: mainGroups.length,
+      totalSubagents: subagentGroupsAll.length,
+      totalToolCalls: careerToolCalls,
+      totalCompactions: careerCompactions,
+      nightRequests: careerNightReqs,
+      peakSpeed: Math.round(careerPeakSpeed * 10) / 10,
+      bestCacheRate: Math.round(careerBestCache * 10) / 10
+    };
+
+    const sessionTitle = blankUiSession
+      ? (overrideTitle || (isNewChat ? '新对话' : '同步当前对话'))
+      : resolveGroupTitle(activeGroup);
+    const fallbackModel = active?.model || modelRows[0]?.model || allParsers.find(p => p.model)?.model || 'Codex';
+
+    const sideTidRaw = (hasOverride && typeof override.sideThreadId === 'string' && UUID_RE.test(override.sideThreadId))
+      ? override.sideThreadId
+      : null;
+    let sideSession = null;
+    if (sideTidRaw && sideTidRaw !== activeMainId && sideTidRaw !== (activeGroup?.threadId || null)) {
+      const sg = groupById.get(sideTidRaw) || null;
+      if (sg && sg.primary) {
+        const sp = sg.primary;
+        const sCtxWin = sp.contextWindow || 258400;
+        const sCtxUsed = sp.contextUsed || 0;
+        const sCtxPct = sCtxWin > 0 ? Math.min(100, Math.round((sCtxUsed / sCtxWin) * 1000) / 10) : 0;
+        const sIn = sg.inputTokens || 0;
+        const sCached = sg.cachedTokens || 0;
+        const sCacheRate = sIn > 0 ? Math.round((sCached / sIn) * 1000) / 10 : null;
+        const sSpeed = Number.isFinite(sp.lastSpeed) && sp.lastSpeed > 0 ? sp.lastSpeed : 0;
+        const sHasContext = Boolean(sCtxUsed > 0 || sIn > 0 || (sg.turnCount || 0) > 0 || (sg.responses?.size || 0) > 0);
+        sideSession = {
+          threadId: sg.threadId,
+          hasContext: sHasContext,
+          contextUsed: sCtxUsed,
+          contextWindow: sCtxWin,
+          contextPercent: sCtxPct,
+          contextStatus: contextStatus(sCtxPct, sCtxWin),
+          sessionCacheRate: sCacheRate,
+          cacheHitRate: sCacheRate,
+          speed: sSpeed,
+          speedStatus: speedStatus(sSpeed),
+          activePhase: sp.activePhase || 'idle',
+          activeTurn: Boolean(sp.activeTurn),
+          waitingForInput: Boolean(sp.activeTurn && sp.waitingForInput),
+          errorCount: sg.errorCalls || 0,
+          updatedAt: sg.updatedAt || 0
+        };
+      }
+    }
+
+    return {
+      mode: 'live',
+      source: (overrideTid || effectiveLockedId || isNewChat || this.uiThreadId || this.uiIsNewChat || this.selectedThreadId) ? 'codex-desktop' : 'codex-local',
+      generatedAt: nowMs,
+      sessionCount: mainGroups.length,
+      subagentTotalCount: subagentGroupsAll.length,
+      lockedThreadId: effectiveLockedId,
+      sideSession,
+      git: gitInfo,
+      today: {
+        total: todayUsage.total_tokens,
+        billable: Math.max(0, todayUsage.total_tokens - (todayUsage.cached_input_tokens || 0)),
+        input: todayUsage.input_tokens,
+        cached: todayUsage.cached_input_tokens,
+        output: todayUsage.output_tokens,
+        reasoning: todayUsage.reasoning_output_tokens,
+        requests: todayRequests,
+        cacheHitRate: todayUsage.input_tokens > 0 ? Math.round((todayUsage.cached_input_tokens / todayUsage.input_tokens) * 1000) / 10 : 0,
+        costUsd: Math.round(todayCostUsd * 1000) / 1000,
+        cacheSavedUsd: Math.round(todayCacheSavedUsd * 1000) / 1000
+      },
+      session: {
+        threadId: blankUiSession ? (pendingSelectedTid || null) : (activeGroup?.threadId || null),
+        isNewChat: Boolean(isNewChat),
+        parentThreadId: blankUiSession ? null : (activeGroup?.parentThreadId || null),
+        parentTitle: !blankUiSession && activeMainGroup && activeMainGroup !== activeGroup ? resolveGroupTitle(activeMainGroup) : '',
+        isSubagent: blankUiSession ? false : Boolean(activeGroup?.isSubagent),
+        agentNickname: blankUiSession ? '' : (activeGroup?.agentNickname || ''),
+        agentPath: blankUiSession ? '' : (activeGroup?.agentPath || ''),
+        title: sessionTitle,
+        folderName: blankUiSession ? '' : (activeGroup?.folderName || ''),
+        model: fallbackModel,
+        totalTokens: blankUiSession ? 0 : sessTotalTokens,
+        billableTokens: blankUiSession ? 0 : sessBillableTokens,
+        mainTokens: blankUiSession ? 0 : mainTokens,
+        subagentTokens: (!blankUiSession && includeSubs) ? subTokSum : 0,
+        requests: blankUiSession ? 0 : sessRequests,
+        costUsd: blankUiSession ? 0 : Math.round(sessCostUsd * 1000) / 1000,
+        mainCostUsd: blankUiSession ? 0 : Math.round(mainCostUsd * 1000) / 1000,
+        subagentCostUsd: blankUiSession ? 0 : Math.round((includeSubs ? subCostSum : 0) * 1000) / 1000,
+        cacheSavedUsd: blankUiSession ? 0 : Math.round(sessSavedUsd * 1000) / 1000,
+        subagentCount: (!blankUiSession && includeSubs) ? activeSubagentsRaw.length : 0,
+        activeSubagentCount: (!blankUiSession && includeSubs) ? (subRunning + subWaiting) : 0,
+        compactions: blankUiSession ? 0 : (activeGroup?.compactions || 0),
+        activeTurn: blankUiSession ? false : Boolean(active?.activeTurn),
+        activeTurnStartedAt: blankUiSession ? null : (active?.turnStartAt || null),
+        activePhase: blankUiSession ? 'idle' : (active?.activePhase || 'idle'),
+        waitingForInput: blankUiSession ? false : activeWaiting,
+        turnSteps: blankUiSession ? { items: [], doneCount: 0, totalCount: 0, progressPercent: 0, waitingForInput: false } : turnSteps,
+        runningToolsCount: blankUiSession ? 0 : (active?.runningTools?.size || 0),
+        toolKind: blankUiSession ? null : (active?.lastToolKind || null),
+        activeToolName: blankUiSession ? null : (active?.lastToolName || null),
+        contextUsed: blankUiSession ? 0 : ctxUsed,
+        contextWindow: blankUiSession ? 258400 : ctxWin,
+        contextPercent: blankUiSession ? 0 : ctxPct,
+        contextStatus: blankUiSession ? 'normal' : contextStatus(ctxPct, ctxWin),
+        contextHealth: blankUiSession ? { status: 'healthy', advice: '待命就绪 · 新对话', alerts: [] } : ctxHealth,
+        contextBreakdown: blankUiSession ? { uncached: 0, cached: 0, output: 0, reasoning: 0, remaining: 258400 } : (active?.contextBreakdown || { uncached: 0, cached: 0, output: 0, reasoning: 0, remaining: Math.max(0, ctxWin - ctxUsed) }),
+        cacheHitRate: blankUiSession ? 0 : sessionCacheRate,
+        sessionCacheRate: blankUiSession ? 0 : sessionCacheRate,
+        mainCacheRate: blankUiSession ? 0 : mainCacheRate,
+        subagentCacheRate: blankUiSession ? 0 : (includeSubs ? subagentCacheRate : 0),
+        latestCacheRate: blankUiSession ? 0 : latestCacheRate,
+        speed: blankUiSession ? 0 : (active?.lastSpeed || 0),
+        speedStatus: blankUiSession ? 'idle' : speedStatus(active?.lastSpeed || 0),
+        firstTokenMs: blankUiSession ? null : (active?.lastFirstTokenMs ?? null),
+        durationMs: blankUiSession ? null : (active?.lastDurationMs ?? null),
+        turnHistory: blankUiSession ? [] : (active?.turnHistory || []),
+        completedTurns: blankUiSession ? [] : (active?.completedTurns || []),
+        totalCompletedTurns: blankUiSession ? 0 : Math.max(active?.completedTurnCount || 0, (active?.completedTurns || []).length)
+      },
+      subagents: {
+        parentThreadId: blankUiSession ? (pendingSelectedTid || null) : (activeMainGroup?.threadId || null),
+        parentTitle: blankUiSession ? sessionTitle : resolveGroupTitle(activeMainGroup),
+        lockedSubagentId: (!blankUiSession && effectiveLockedId && soloSubagent) ? activeGroup.threadId : null,
+        totalCount: blankUiSession ? 0 : activeSubagentsRaw.length,
+        runningCount: blankUiSession ? 0 : subRunning,
+        waitingCount: blankUiSession ? 0 : subWaiting,
+        errorCount: blankUiSession ? 0 : subErrors,
+        doneCount: blankUiSession ? 0 : subDone,
+        mainTokens: blankUiSession ? 0 : (activeMainGroup?.tokens || 0),
+        mainCostUsd: blankUiSession ? 0 : Math.round((activeMainGroup?.costUsd || 0) * 1000) / 1000,
+        totalTokens: blankUiSession ? 0 : subTokSum,
+        billableTokens: blankUiSession ? 0 : subBillSum,
+        totalCostUsd: blankUiSession ? 0 : Math.round(subCostSum * 1000) / 1000,
+        cacheSavedUsd: blankUiSession ? 0 : Math.round(subSavedSum * 1000) / 1000,
+        cacheHitRate: blankUiSession ? 0 : subagentCacheRate,
+        items: blankUiSession ? [] : activeSubItems.slice(0, 48)
+      },
+      backgroundTasks,
+      career,
+      quota: activeQuota,
+      tiboReset: this.tiboReset,
+      trend: {
+        days7: buildDays(7),
+        days30: buildDays(30),
+        heatmap365: buildDays(365),
+        weeklyCycles: buildWeeklyCycles(activeQuota, 6),
+        hourly24,
+        peakHour
+      },
+      projects,
+      models: modelRows,
+      requests: reqRows,
+      tools: {
+        totalCalls: allToolEvents.length,
+        errorCalls: errorToolCalls,
+        byName: toolsByName,
+        recent: recentTools,
+        hotspots: {
+          errors: errorHotspots,
+          slow: slowHotspots
+        }
+      },
+      sessionsList
+    };
+  }
+
+  hasParserForThread(threadId) {
+    if (typeof threadId !== 'string' || !UUID_RE.test(threadId)) return false;
+    for (const p of this.parsers.values()) {
+      if (p.threadId === threadId) return true;
+    }
+    return false;
+  }
+
+  resolveActiveCwd(overrideThreadId = null) {
+    if (overrideThreadId && typeof overrideThreadId === 'object') {
+      const lockTid = typeof overrideThreadId.lockedThreadId === 'string' && UUID_RE.test(overrideThreadId.lockedThreadId)
+        ? overrideThreadId.lockedThreadId
+        : null;
+      if (lockTid) {
+        const allP = [...this.parsers.values()].sort((a, b) => (b.updatedAt || b.mtimeMs) - (a.updatedAt || a.mtimeMs));
+        const hit = allP.find(p => p.threadId === lockTid && p.cwd);
+        return hit?.cwd || '';
+      }
+      if (overrideThreadId.isNewChat) return '';
+      if (typeof overrideThreadId.threadId === 'string' && UUID_RE.test(overrideThreadId.threadId)) {
+        const tid = overrideThreadId.threadId;
+        const allP = [...this.parsers.values()].sort((a, b) => (b.updatedAt || b.mtimeMs) - (a.updatedAt || a.mtimeMs));
+        const mainHit = allP.find(p => p.threadId === tid && !p.isSubagent && p.cwd);
+        if (mainHit?.cwd) return mainHit.cwd;
+        const anyHit = allP.find(p => p.threadId === tid && p.cwd);
+        return anyHit?.cwd || '';
+      }
+      if (overrideThreadId.isolated) return '';
+      overrideThreadId = null;
+    }
+    if (overrideThreadId === '__new_chat__' || (!overrideThreadId && !this.lockedThreadId && this.uiIsNewChat)) {
+      return '';
+    }
+    const allParsers = [...this.parsers.values()].sort((a, b) => (b.updatedAt || b.mtimeMs) - (a.updatedAt || a.mtimeMs));
+    const findCwdForTid = tid => {
+      if (!tid) return '';
+      const hit = allParsers.find(p => p.threadId === tid && p.cwd);
+      return hit?.cwd || '';
+    };
+    if (overrideThreadId && UUID_RE.test(overrideThreadId)) {
+      const mainHit = allParsers.find(p => p.threadId === overrideThreadId && !p.isSubagent && p.cwd);
+      if (mainHit?.cwd) return mainHit.cwd;
+      return findCwdForTid(overrideThreadId);
+    }
+    if (this.lockedThreadId) {
+      const c = findCwdForTid(this.lockedThreadId);
+      if (c) return c;
+    }
+    const targetTid = this.uiThreadId || this.selectedThreadId;
+    if (targetTid) {
+      const mainHit = allParsers.find(p => p.threadId === targetTid && !p.isSubagent && p.cwd);
+      if (mainHit?.cwd) return mainHit.cwd;
+      const anyHit = findCwdForTid(targetTid);
+      if (anyHit) return anyHit;
+      if (this.uiThreadId) return '';
+    }
+    const mainWithCwd = allParsers.find(p => !p.isSubagent && !p.parentThreadId && p.cwd);
+    if (mainWithCwd?.cwd) return mainWithCwd.cwd;
+    return allParsers.find(p => p.cwd)?.cwd || '';
+  }
+
+  async getActiveGitDiff(overrideThreadId = null) {
+    const cwd = this.resolveActiveCwd(overrideThreadId);
+    return cwd ? readGitDiffStatAsync(cwd, this.gitDiffCache, this.gitDiffInFlight) : { ok: false, cwd: '', files: [], totalAdd: 0, totalDel: 0, branch: '' };
+  }
+
+  async getActiveFileDiff(relPath, overrideThreadId = null) {
+    const cwd = this.resolveActiveCwd(overrideThreadId);
+    return cwd ? readGitFileDiffAsync(cwd, relPath) : { ok: false, path: String(relPath || ''), error: 'no-cwd' };
+  }
+
+  // Pure in-memory on-demand cross-session search (zero disk index, zero snapshot leakage)
+  async searchSessions(rawQuery, opts = {}) {
+    const t0 = Date.now();
+    const query = String(rawQuery || '').trim().slice(0, 120);
+    const tokens = query.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
+    if (!tokens.length) return { query: '', items: [], scannedCount: 0, elapsedMs: 0 };
+
+    const limit = Math.min(24, Math.max(1, Number(opts.limit) || 16));
+    const projFilter = String(opts.project || '').trim().toLowerCase();
+    const budgetMs = Math.min(1500, Math.max(200, Number(opts.budgetMs) || 800));
+    const maxScan = Math.min(512, Math.max(60, Number(opts.maxScan) || 512));
+    // Exclude subagents and deduplicate paginated rollout files by canonical threadId
+    const seenTid = new Set();
+    const allParsers = [];
+    for (const p of [...this.parsers.values()]
+      .filter(p => !p.isSubagent && !p.parentThreadId)
+      .sort((a, b) => (b.updatedAt || b.mtimeMs) - (a.updatedAt || a.mtimeMs))) {
+      const key = p.threadId || p.filename;
+      if (seenTid.has(key)) continue;
+      seenTid.add(key);
+      allParsers.push(p);
+    }
+    const parsers = allParsers.slice(0, maxScan);
+    const cappedByFiles = allParsers.length > maxScan;
+    let budgetHit = false;
+    let limitHit = false;
+
+    const resolveTitle = p => (p.threadId && this.titleIndex.get(p.threadId))
+      || p.title
+      || (p.folderName ? `${p.folderName} 会话` : 'Codex 会话');
+
+    const items = [];
+    let scannedCount = 0;
+
+    for (const p of parsers) {
+      if (items.length >= limit) { limitHit = true; break; }
+      if (Date.now() - t0 >= budgetMs) { budgetHit = true; break; }
+      const folder = p.folderName || (p.cwd ? path.basename(p.cwd) : '') || '';
+      if (projFilter && !folder.toLowerCase().includes(projFilter)) continue;
+      scannedCount += 1;
+      const title = resolveTitle(p);
+      let hitsInSession = 0;
+
+      // 1. Check session title + folder quick match
+      const metaText = `${title} ${folder}`.trim();
+      const metaSnip = extractSearchSnippet(metaText, tokens);
+      if (metaSnip) {
+        items.push({
+          threadId: p.threadId || null,
+          title,
+          folderName: folder,
+          role: 'title',
+          updatedAt: p.updatedAt || Math.round(p.mtimeMs || 0),
+          snippet: metaSnip
+        });
+        hitsInSession += 1;
+      }
+
+      // 2. On-demand streaming scan of JSONL body (up to 4 MiB per file, skipping developer prompts)
+      if (hitsInSession >= 2 || items.length >= limit) continue;
+      let handle;
+      try {
+        handle = await fsp.open(p.filename, 'r');
+        const st = await handle.stat();
+        const readBytes = Math.min(st.size, 4 * 1024 * 1024);
+        if (readBytes <= 0) continue;
+        const buf = Buffer.alloc(readBytes);
+        const { bytesRead } = await handle.read(buf, 0, readBytes, st.size - readBytes);
+        const text = buf.subarray(0, bytesRead).toString('utf8');
+        const lines = text.split('\n');
+        // Scan from newest to oldest inside the session for fresher context hits
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (hitsInSession >= 2) break;
+          if (items.length >= limit) { limitHit = true; break; }
+          if (Date.now() - t0 >= budgetMs) { budgetHit = true; break; }
+          const line = lines[i];
+          if (!line || line.length < 12) continue;
+          // Fast pre-check before JSON.parse
+          const lowLine = line.toLowerCase();
+          if (!lowLine.includes(tokens[0])) continue;
+          let row;
+          try { row = JSON.parse(line); } catch { continue; }
+          const pl = row?.payload;
+          if (!pl || typeof pl !== 'object') continue;
+          let role = '';
+          let body = '';
+          if (row.type === 'response_item' && pl.type === 'message' && (pl.role === 'user' || pl.role === 'assistant')) {
+            role = pl.role;
+            if (Array.isArray(pl.content)) {
+              body = pl.content
+                .filter(c => c && (c.type === 'input_text' || c.type === 'output_text' || typeof c.text === 'string'))
+                .map(c => String(c.text || ''))
+                .join('\n');
+            } else if (typeof pl.content === 'string') {
+              body = pl.content;
+            }
+          } else if (row.type === 'event_msg' && pl.type === 'user_message' && typeof pl.message === 'string') {
+            role = 'user';
+            body = pl.message;
+          } else if (row.type === 'response_item' && (pl.type === 'function_call_output' || pl.type === 'custom_tool_call_output') && typeof pl.output === 'string') {
+            const head = pl.output.slice(0, 240);
+            if (pl.is_error || pl.error || /error|failed|exception|exit code [1-9]/i.test(head)) {
+              role = 'error';
+              body = pl.output.slice(0, 3000);
+            }
+          }
+          if (!body) continue;
+          // Skip injected system boilerplate
+          if (role === 'user' && /^\s*<(?:environment_context|permissions|collaboration_mode|INSTRUCTIONS)/i.test(body)) continue;
+          const snip = extractSearchSnippet(body, tokens);
+          if (!snip) continue;
+          const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN;
+          items.push({
+            threadId: p.threadId || null,
+            title,
+            folderName: folder,
+            role,
+            updatedAt: Number.isFinite(ts) ? ts : (p.updatedAt || Math.round(p.mtimeMs || 0)),
+            snippet: snip
+          });
+          hitsInSession += 1;
+        }
+      } catch {}
+      finally { await handle?.close(); }
+    }
+
+    return {
+      query,
+      items: items.slice(0, limit),
+      scannedCount,
+      totalCandidates: allParsers.length,
+      truncated: budgetHit || cappedByFiles || limitHit,
+      budgetHit,
+      cappedByFiles,
+      elapsedMs: Date.now() - t0
+    };
+  }
+}
+
+module.exports = {
+  CodexDataEngine,
+  SessionFileParser,
+  SESSION_CACHE_VERSION,
+  discoverJsonl,
+  readOfficialQuota,
+  canonicalRepoKey,
+  parsePorcelainZ,
+  parseNumstatZ,
+  readGitStatusAsync,
+  readGitStatusCached,
+  readGitDiffStatAsync,
+  readGitDiffStatCached,
+  readGitFileDiffAsync,
+  getDefaultExportDir,
+  saveExportFileAtomic,
+  resolveSafeExportPath,
+  computeContextHealth,
+  codexHome,
+  localDay,
+  parseUsage,
+  estimateUsageCost,
+  speedStatus,
+  contextStatus,
+  describeQuotaWindow,
+  normalizeQuotaWindows,
+  recomputeQuotaSnapshot,
+  collectSessionQuotaBundle,
+  mergeQuotaSnapshots,
+  normalizeTiboReset,
+  fetchTiboResetForecast
+};

@@ -1,0 +1,18 @@
+# Enforce consistent line endings across Windows & GitHub Source ZIPs
+* text=auto eol=lf
+
+# Windows scripts must stay CRLF (especially .cmd with UTF-8 Chinese messages)
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.vbs text eol=crlf
+
+# Binary assets
+*.png binary
+*.gif binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.webm binary
+*.ico binary
+*.zip binary
