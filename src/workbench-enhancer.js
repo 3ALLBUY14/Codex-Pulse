@@ -418,13 +418,42 @@
           }
         }
         @keyframes cpSbOrbit{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
-        @keyframes cpSbBreath{0%,100%{opacity:calc(1 - .75 * var(--cp-ring));transform:scale(calc(1 - .13 * var(--cp-ring)))}50%{opacity:1;transform:scale(calc(1 + .1 * var(--cp-ring)))}}
+        @keyframes cpSbBreath{0%,100%{opacity:calc(1 - .32 * var(--cp-ring));transform:scale(calc(1 - .08 * var(--cp-ring)))}50%{opacity:1;transform:scale(calc(1 + .1 * var(--cp-ring)))}}
         .pulse-sb-badge{
           position:absolute;right:10px;top:50%;transform:translateY(-50%);pointer-events:none;z-index:5;
           width:15px;height:15px;display:grid;place-items:center;transition:opacity .14s ease;
         }
         .pulse-sb-badge svg{display:block}
+        .pulse-sb-badge[data-group]{
+          position:static;transform:none;flex:none;margin-inline-end:4px;opacity:1!important;
+        }
+        .pulse-sb-badge[data-pair]{width:28px;grid-template-columns:15px 8px;gap:5px}
+        [data-pulse-sb-pair]:not(:hover):not(:focus-within) .ms-2{min-width:32px}
+        [data-pulse-sb-group="replace"] [data-sidebar-section-status]{display:none}
+        [data-pulse-sb-group="wave"]>.pulse-sb-badge[data-group]{width:8px;grid-template-columns:8px}
+        [data-pulse-sb-group="wave"]>.pulse-sb-badge[data-group]::before{display:none}
+        .psb-unread{
+          display:block;width:7px;height:7px;box-sizing:border-box;border-radius:50%;
+          background:radial-gradient(circle at 43% 38%,#f2fbff 4%,#99dcff 35%,#56adff 90%);
+          border:1px solid #b9e6ff;box-shadow:0 0 5px #63baff80,0 0 9px #4998ff36;
+        }
+        html[data-pulse-light] .psb-unread{
+          background:radial-gradient(circle at 43% 38%,#e5faff,#58b5ff 42%,#1475df);
+          border-color:#236fcb;box-shadow:0 0 4px #2089e659;
+        }
+        .pulse-sb-badge[data-group][data-st="running"]::before{
+          content:"";width:4px;height:4px;border-radius:50%;background:currentColor;
+          --cp-ring:var(--cp-dots);
+          box-shadow:-5px 0 currentColor,5px 0 currentColor
+        }
+        @media(prefers-reduced-motion:no-preference){
+          html[data-pulse-sb~="dots"] .pulse-sb-badge[data-group][data-st="running"]::before{
+            animation:cpSbBreath 2s ease-in-out infinite var(--cp-playback,running)
+          }
+        }
         .pulse-sb-badge[data-st="running"]{color:var(--cp-accent)}
+        html[data-pulse-light] .pulse-sb-badge[data-st="running"] svg{filter:brightness(.75)}
+        html[data-pulse-light] .pulse-sb-badge[data-st="running"] circle:first-child{stroke-opacity:.48}
         @media (prefers-reduced-motion:no-preference){
           html[data-pulse-sb~="ring"] .pulse-sb-badge[data-st="running"] .psb-arc{
             transform-origin:8px 8px;animation:cpSbOrbit calc(2.6s - 1.5s * var(--cp-ring)) linear infinite;
@@ -433,15 +462,15 @@
           html[data-pulse-sb~="ring"] .pulse-sb-badge[data-st="waiting"] svg{animation:cpSbBreath 2.2s ease-in-out infinite}
         }
         .pulse-sb-badge[data-st="waiting"]{color:#e5b567}
-        .pulse-sb-badge[data-st="error"]{color:#f47280}
+        .pulse-sb-badge[data-st="error"]{color:#ff727d}
         .pulse-sb-badge[data-st="completed"]{color:rgba(110,231,183,0.78)}
         html[data-pulse-light] .pulse-sb-badge[data-st="waiting"]{color:#b45309}
         html[data-pulse-light] .pulse-sb-badge[data-st="error"]{color:#be123c}
         html[data-pulse-light] .pulse-sb-badge[data-st="completed"]{color:#15803d}
         [data-pulse-sb-active="1"]:not(:hover):not(:focus-within) .ms-2 > div:first-child,
         [data-pulse-sb-active="1"]:not(:hover):not(:focus-within) [class*="animate-spin"]{opacity:0!important}
-        [data-pulse-sb-active="1"]:hover > .pulse-sb-badge,
-        [data-pulse-sb-active="1"]:focus-within > .pulse-sb-badge{opacity:0!important}
+        [data-pulse-sb-active="1"]:hover > .pulse-sb-badge:not([data-group]),
+        [data-pulse-sb-active="1"]:focus-within > .pulse-sb-badge:not([data-group]){opacity:0!important}
         html[data-pulse-sleep]{--cp-playback:paused}
         html[data-pulse-sleep] :is(.pulse-sb-badge,#pulse-inline-optics,#pulse-turn-progress) *{animation-play-state:paused!important}
         /* Codex Pulse Original Optical-Etched Right-Aligned Per-Turn Micro-Telemetry */
@@ -1530,9 +1559,13 @@
         if (!n) return;
         n.querySelectorAll?.(':scope>.pulse-sb-badge').forEach(b => b.remove());
         n.removeAttribute?.('data-pulse-sb-active');
+        n.removeAttribute?.('data-pulse-sb-pair');
+        n.removeAttribute?.('data-pulse-sb-group');
         if (n.dataset?.cpPosSet === '1') { n.style.removeProperty('position'); delete n.dataset.cpPosSet; }
       };
       if (!this.sidebarBadges || !aside || !tel) {
+        clearTimeout(this._sbExpiry);
+        this._sbUnread = null;
         this._lastSbTel = null; this._lastSbAside = null; this._sbDirty = true;
         this._sbRows?.forEach(clr); this._sbRows?.clear();
         document.querySelectorAll('.pulse-sb-badge').forEach(n => n.remove());
@@ -1541,19 +1574,29 @@
       }
       if (!force && this._lastSbTel === tel && this._lastSbAside === aside && !this._sbDirty) return;
       this._lastSbTel = tel; this._lastSbAside = aside; this._sbDirty = false;
-      const s = tel.session || {}, ph = s.activePhase || 'idle', prio = { running: 4, waiting: 3, error: 2, completed: 1, idle: 0 };
-      const aSt = s.waitingForInput ? 'waiting' : ['thinking', 'tool', 'generating'].includes(ph) ? 'running' : ph === 'completed' ? 'completed' : s.turnSteps?.items?.some(x => x.status === 'error') ? 'error' : 'idle';
+      const s = tel.session || {}, ph = s.activePhase || 'idle', prio = { waiting: 4, error: 3, running: 2, completed: 1, idle: 0 };
+      const higher = (a, b) => (prio[b] || 0) > (prio[a] || 0) ? b : a;
+      const now = Date.now();
+      let expiry = Infinity;
+      const recent = time => {
+        const end = Number(time) + 10000;
+        if (!(end > now && end <= now + 10000)) return 'idle';
+        expiry = Math.min(end, expiry);
+        return 'completed';
+      };
+      const aSt = s.waitingForInput ? 'waiting' : ['thinking', 'tool', 'generating'].includes(ph) ? 'running'
+        : ph === 'completed' ? recent(s.completedTurns?.at(-1)?.completedAt) : 'idle';
       const nm = v => String(v || '').replace(/\s+/g, ' ').trim().toLowerCase();
       const normId = v => nm(v).replace(/^local:/, '');
       const pMap = new Map(), pRawCnt = new Map(), sPMap = new Map(), byId = new Map(), byT = new Map(), tCnt = new Map(), aId = normId(s.threadId);
       const projs = tel.projects || [];
       for (const p of projs) { const k = nm(p?.name); if (k) pRawCnt.set(k, (pRawCnt.get(k) || 0) + 1); }
-      for (const p of projs) { const k = nm(p?.name); if (k && pRawCnt.get(k) === 1) pMap.set(k, p.status || 'idle'); }
+      for (const p of projs) { const k = nm(p?.name); if (k && pRawCnt.get(k) === 1 && p.status !== 'completed') pMap.set(k, p.status || 'idle'); }
       const list = tel.sessionsList || [];
       for (const it of list) { const tk = nm(it?.title); if (tk) tCnt.set(tk, (tCnt.get(tk) || 0) + 1); }
       for (const it of list) {
         if (!it) continue;
-        const st = it.waitingForInput ? 'waiting' : (it.status || 'idle');
+        const st = it.waitingForInput ? 'waiting' : it.status === 'completed' ? recent(it.completedAt ?? it.updatedAt) : (it.status || 'idle');
         const ik = normId(it.threadId || it.id), tk = nm(it.title), fk = nm(it.folderName);
         if (ik) byId.set(ik, st);
         if (tk && (tCnt.get(tk) || 0) <= 1 && st !== 'idle') byT.set(tk, st);
@@ -1572,7 +1615,7 @@
         if (c === 'false' || a === 'true') return false;
         return !r.closest('[data-sidebar-project-container-id]')?.querySelector('[data-app-action-sidebar-thread-row]');
       };
-      const TIP = { running: '运行中', waiting: '等待操作确认 / 提问', error: '工具执行异常', completed: '本轮已完成' };
+      const TIP = { running: '运行中', waiting: '等待操作确认 / 提问', error: '任务异常，需要处理', completed: '本轮已完成', unread: '有未读回复' };
       const SVG = {
         running: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.2" stroke-opacity=".22"/><path class="psb-arc" d="M8 2.4a5.6 5.6 0 0 1 4.85 2.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><circle cx="8" cy="8" r="1.9" fill="currentColor"/></svg>',
         waiting: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><polygon points="8,2.2 13.8,8 8,13.8 2.2,8" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.6" fill="currentColor"/></svg>',
@@ -1580,15 +1623,30 @@
         completed: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.6 6.6 11.6 12.6 5.2" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>'
       };
       const prev = this._sbRows || new Set(), next = new Set(), colBox = new Set();
-      const put = (el, st) => {
+      const put = (el, st, unread = false, flash = false, group = false) => {
         if (!el) return;
         let b = el.querySelector(':scope>.pulse-sb-badge');
+        if (unread && (!st || st === 'idle')) st = 'unread';
         if (!st || st === 'idle') { clr(el); return; }
         next.add(el);
         if (el.getAttribute('data-pulse-sb-active') !== '1') el.setAttribute('data-pulse-sb-active', '1');
         if (getComputedStyle(el).position === 'static') { el.style.position = 'relative'; el.dataset.cpPosSet = '1'; }
         if (!b) { b = document.createElement('span'); b.className = 'pulse-sb-badge'; el.appendChild(b); }
-        if (b.dataset.st !== st) { b.dataset.st = st; b.title = TIP[st] || ''; b.innerHTML = SVG[st] || ''; }
+        const pair = unread && st !== 'unread';
+        el.toggleAttribute('data-pulse-sb-pair', pair && !group);
+        if (b.dataset.st !== st || b.hasAttribute('data-pair') !== pair) {
+          b.dataset.st = st;
+          b.toggleAttribute('data-group', group);
+          b.toggleAttribute('data-pair', pair);
+          b.title = TIP[st] + (pair ? '，有未读回复' : '');
+          b.setAttribute('role','img');
+          b.setAttribute('aria-label', b.title);
+          b.innerHTML = (group && st === 'running' ? '' : SVG[st] || '') + (unread ? '<i class="psb-unread"></i>' : '');
+        }
+        if (flash && document.documentElement.matches(group ? '[data-pulse-sb~="dots"]' : '[data-pulse-sb~="ring"]')
+          && !matchMedia('(prefers-reduced-motion:reduce)').matches) {
+          b.querySelector('.psb-unread')?.animate({scale:[1,1.25,1],filter:['none','brightness(1.45)','none']},650);
+        }
       };
       const resolveThreadSt = r => {
         const tid = normId(r.getAttribute('data-sidebar-archive-thread-id') || r.getAttribute('data-app-action-sidebar-thread-id'));
@@ -1596,6 +1654,35 @@
         if (tid) return byId.has(tid) ? byId.get(tid) : (isC && (!aId || tid === aId) ? aSt : 'idle');
         return isC ? aSt : (byT.get(nm(r.getAttribute('data-app-action-sidebar-thread-title') || r.textContent)) || 'idle');
       };
+      const wasUnread = this._sbUnread;
+      const unreadIds = this._sbUnread = new Map();
+      const nativeUnread = r => r.dataset.sidebarIndicator === 'unread' ||
+        (!r.dataset.sidebarIndicator && Boolean(r.querySelector('.bg-unread')));
+      const info = new Map();
+      for (const r of tRows) {
+        const key = normId(r.dataset.sidebarArchiveThreadId || r.dataset.appActionSidebarThreadId) || r;
+        const unread = nativeUnread(r);
+        unreadIds.set(key, unread);
+        let st = resolveThreadSt(r);
+        const native = r.dataset.sidebarIndicator;
+        if (native === 'working') st = higher('running', st);
+        if (native === 'error' || native === 'failed') st = 'error';
+        if (native === 'waiting' || native === 'approval') st = 'waiting';
+        if (unread && st === 'completed') st = 'idle';
+        info.set(r, {st, unread, flash: unread && wasUnread?.get(key) === false});
+      }
+      const aggregate = (box, st, unread = false) => {
+        let flash = false;
+        for (const r of box?.querySelectorAll('[data-app-action-sidebar-thread-row]') || []) {
+          const row = info.get(r);
+          if (!row) continue;
+          st = higher(st, row.st);
+          unread ||= row.unread;
+          flash ||= row.flash;
+        }
+        return {st, unread, flash};
+      };
+      const folders = new Map();
       pRows.forEach(r => {
         const col = isCol(r), bx = r.closest('[data-sidebar-project-container-id]');
         if (col && bx) colBox.add(bx);
@@ -1603,20 +1690,36 @@
         const lbl = nm(r.getAttribute('data-app-action-sidebar-project-label') || r.textContent);
         const dup = (pCnt.get(lbl) || 0) > 1 || (pRawCnt.get(lbl) || 0) > 1;
         let st = 'idle';
-        if (!dup && pMap.has(lbl)) st = pMap.get(lbl);
-        else if (!dup && sPMap.has(lbl)) st = sPMap.get(lbl);
-        else if (bx) {
-          bx.querySelectorAll('[data-app-action-sidebar-thread-row]').forEach(tr => {
-            const ts = resolveThreadSt(tr); if ((prio[ts] || 0) > (prio[st] || 0)) st = ts;
-          });
-        } else if (!dup && !s.isNewChat && nm(s.folderName) === lbl) st = aSt;
-        put(r, st);
+        if (!dup) st = higher(pMap.get(lbl) || 'idle', sPMap.get(lbl));
+        if (!bx && !dup && !s.isNewChat && nm(s.folderName) === lbl) st = higher(st, aSt);
+        const summary = aggregate(bx, st === 'completed' && bx?.querySelector('[data-app-action-sidebar-thread-row]') ? 'idle' : st, nativeUnread(r));
+        if (summary.unread && !bx?.querySelector('[data-app-action-sidebar-thread-row]') && st === 'completed') summary.st = 'idle';
+        folders.set(r, summary);
+        put(r, summary.st, summary.unread, summary.flash);
       });
       tRows.forEach(r => {
         const bx = r.closest('[data-sidebar-project-container-id]');
         if (bx && colBox.has(bx)) { put(r, 'idle'); return; }
-        put(r, resolveThreadSt(r));
+        const item = info.get(r);
+        put(r, item.st, item.unread, item.flash);
       });
+      for (const toggle of aside.querySelectorAll('[data-app-action-sidebar-section-toggle][aria-expanded="false"]')) {
+        const head = toggle.closest('[data-sidebar-archive-motion]');
+        const box = toggle.closest('[data-app-action-sidebar-section]');
+        if (!head || !box) continue;
+        const slot = head.querySelector('[data-sidebar-section-status]');
+        const dots = slot?.querySelector('[data-pulse-group-dots]');
+        const agg = aggregate(box, dots ? 'running' : 'idle', !!slot?.querySelector('.bg-unread'));
+        for (const [row, summary] of folders) if (box.contains(row)) {
+          agg.st = higher(agg.st, summary.st);
+          agg.unread ||= summary.unread;
+          agg.flash ||= summary.flash;
+        }
+        if (dots && agg.st === 'running' && !agg.unread) continue;
+        if (slot?.querySelector('button')) continue;
+        head.dataset.pulseSbGroup = dots && agg.st === 'running' ? 'wave' : 'replace';
+        put(head, agg.st, agg.unread, agg.flash, true);
+      }
       if (!pRows.length && !tRows.length) {
         aside.querySelectorAll('button[data-interactive-row-button="true"],button.nav-row').forEach(b => {
           if (b.id === 'codex-pulse-sidebar-entry' || b.closest('[data-app-action-sidebar-project-row],[data-app-action-sidebar-thread-row]')) return;
@@ -1626,6 +1729,10 @@
       }
       prev.forEach(n => { if (!next.has(n)) clr(n); });
       this._sbRows = next;
+      clearTimeout(this._sbExpiry);
+      if (expiry < Infinity) this._sbExpiry = setTimeout(() => {
+        if (!this.destroyed) this.syncSidebarBadges(this._lastSbTel, true);
+      }, Math.max(1, expiry - Date.now()));
     }
 
     focusSidebarSession({ title = '', folderName = '' } = {}) {
@@ -1983,10 +2090,10 @@
         const modelStr = String(rec.model || s.model || 'Codex').replace(/^openai\//i, '').slice(0, 22);
         const parts = [`<span class="cpt-m">${esc(modelStr)}</span>`];
         if (rec.steps && rec.steps > 1) parts.push(`<span>${rec.steps}步</span>`);
-        if (Number(rec.speed) > 0) parts.push(`<span>${Number(rec.speed).toFixed(1)} t/s</span>`);
+        if (Number(rec.speed) > 0) parts.push(`<span>${Number(rec.speed).toFixed(1)} Token/秒</span>`);
         if (Number.isFinite(Number(rec.cacheRate))) parts.push(`<span>缓存 ${Math.round(Number(rec.cacheRate))}%</span>`);
-        if (tokVal > 0) parts.push(`<span>${fmtTok(tokVal, this.unit)}${useBillable ? ' 净' : ''}</span>`);
-        if (Number(rec.costUsd) >= 0) parts.push(`<span class="cpt-cost">${fmtCost(rec.costUsd || 0, this.currency)}</span>`);
+        if (tokVal > 0) parts.push(`<span>${fmtTok(tokVal, this.unit)} Token${useBillable ? '（不含缓存）' : ''}</span>`);
+        if (Number(rec.costUsd) >= 0) parts.push(`<span class="cpt-cost">约 ${fmtCost(rec.costUsd || 0, this.currency)}</span>`);
         const html = parts.join('<i class="cpt-dot"></i>');
         let el = tgt.container.querySelector(':scope > .cp-turn-foot[data-cp-tf="1"]');
         if (!el) {
@@ -2009,7 +2116,7 @@
           });
           tgt.container.appendChild(el);
         }
-        el.title = `点击查看逐轮缓存与耗费剖析（${useBillable ? '净计费口径' : '总计含缓存'} · ${rec.steps || 1} 步）`;
+        el.title = `点击查看每轮用量与缓存明细（${useBillable ? '不含缓存' : '总计含缓存'} · ${rec.steps || 1} 步）`;
         if (el._html !== html) {
           el._html = html;
           el.innerHTML = html;
@@ -3538,21 +3645,21 @@
         ? '（Git 状态为过期缓存，最新获取失败，未作为已确认清单输出）'
         : (gitFailed
             ? '（未能获取 Git 改动状态）'
-            : (files.length ? files.map(f => `[${f.status || 'M'}] ${f.path}`).join('\n') : '（当前无未提交改动）'));
+            : (files.length ? files.map(f => `[${window.__CodexPulseOptics.gitStatus(f.status)}] ${f.path}`).join('\n') : '（当前无未提交改动）'));
       const diffStat = gitStale
-        ? '（Git Diff 为过期缓存，最新获取失败，未作为已确认统计输出）'
+        ? '（Git 改动 为过期缓存，最新获取失败，未作为已确认统计输出）'
         : (gitFailed
-            ? '（未能获取 Git Diff 统计）'
+            ? '（未能获取 Git 改动 统计）'
             : (gdClean
                 ? '（当前无未提交改动）'
                 : (gdFreshOk && gd.summaryText
-                    ? `${gd.summaryText}\n合计 +${gd.totalAdd || 0} / -${gd.totalDel || 0}`
+                    ? `${window.__CodexPulseOptics.gitSummary(gd.summaryText)}\n合计 +${gd.totalAdd || 0} / -${gd.totalDel || 0}`
                     : changedFiles)));
       const recentErrs = (Array.isArray(tel.tools?.recent) ? tel.tools.recent : [])
         .filter(rt => Boolean(rt?.isError || rt?.status === 'error' || rt?.ok === false))
         .slice(0, 5);
       const errSummary = recentErrs.length
-        ? recentErrs.map(e => `- ${e.name || e.tool || 'tool'}${Number.isFinite(Number(e.durationMs)) ? ` (${Math.round(Number(e.durationMs))}ms)` : ''}`).join('\n')
+        ? recentErrs.map(e => `- ${e.label || window.__CodexPulseOptics.shortToolName(e.name || e.tool)}${e.name ? `（${e.name}）` : ''}${Number.isFinite(e.durationMs) ? ` · ${window.__CodexPulseOptics.toolDuration(e.durationMs)}` : ''}`).join('\n')
         : '（当前会话无工具报错记录）';
       const liveSel = (window.getSelection?.()?.toString() || '').trim();
       const sel = (liveSel || this.selectedText || '').slice(0, 1200) || '（无选中片段）';
@@ -6031,6 +6138,8 @@
       document.querySelectorAll('.pulse-code-bar, .pulse-sb-badge, .cp-turn-foot').forEach(n => n.remove());
       document.querySelectorAll('[data-pulse-sb-active],[data-cp-pos-set]').forEach(n => {
         n.removeAttribute('data-pulse-sb-active');
+        n.removeAttribute('data-pulse-sb-pair');
+        n.removeAttribute('data-pulse-sb-group');
         if (n.dataset?.cpPosSet === '1') { n.style.removeProperty('position'); delete n.dataset.cpPosSet; }
       });
       document.querySelectorAll('[data-pulse-turn-list]').forEach(p => p.removeAttribute('data-pulse-turn-list'));
@@ -6041,6 +6150,7 @@
       });
       this.syncBadgeMotion(0, 0);
       this.syncGroupDots(null);
+      clearTimeout(this._sbExpiry);
       this.hostStyle?.remove();
       this.rail?.remove();
       this.railTip?.remove();

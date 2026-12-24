@@ -4,9 +4,19 @@
 (() => {
   'use strict';
   const clamp = (v, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, Number.isFinite(Number(v)) ? Number(v) : lo));
-  const MAX_WALL_BYTES = 25 * 1024 * 1024;
+  const MAX_WALL_BYTES = 40 * 1024 * 1024;
 
-  const MAX_WALL_SLOTS = 6;
+  const MAX_WALL_SLOTS = 21;
+  const wallIds = Array.from({ length: MAX_WALL_SLOTS }, (_, i) => i + 1);
+  function wallLook(raw, version = '') {
+    const v = raw?.version === version ? raw : {};
+    return {
+      version, fit: ['contain', 'scale-down'].includes(v.fit) ? v.fit : 'cover',
+      wallBlur: Math.round(clamp(v.wallBlur ?? 0, 0, 32)),
+      wallDim: Math.round(clamp(v.wallDim ?? 0, 0, 80)),
+      convScrim: Math.round(clamp(v.convScrim ?? 20, 0, 100))
+    };
+  }
 
   function makeWallpaperThumb(file) {
     return new Promise(resolve => {
@@ -49,17 +59,32 @@
   }
 
   const wallVersion = () => crypto.randomUUID?.() || Date.now() + '-' + Math.random().toString(36).slice(2);
-  const WallStore = {
+  let dbUnavailable = false;
+  const wallDB = {
     open() {
       return new Promise((resolve, reject) => {
+        if (dbUnavailable) { reject(new Error('idb-unavailable')); return; }
         if (typeof indexedDB === 'undefined') { reject(new Error('no-idb')); return; }
         const req = indexedDB.open('codex-pulse-assets', 1);
+        let expired = false;
+        const timer = setTimeout(() => {
+          expired = dbUnavailable = true;
+          reject(new Error('idb-timeout'));
+        }, 1800);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains('wallpapers')) db.createObjectStore('wallpapers');
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error || new Error('idb-open-failed'));
+        req.onsuccess = () => {
+          clearTimeout(timer);
+          if (expired) req.result.close();
+          else resolve(req.result);
+        };
+        req.onerror = () => {
+          clearTimeout(timer);
+          dbUnavailable = true;
+          reject(req.error || new Error('idb-open-failed'));
+        };
       });
     },
     slotKey(slotIdx) {
@@ -157,6 +182,72 @@
         out.sort((a, b) => a.slot - b.slot);
         return out;
       } finally { db.close(); }
+    },
+  };
+
+  // Cache keys are never fetched. Keep metadata and media in the same atomic
+  // cache entry. A fallback slot takes priority even if IndexedDB later recovers.
+  const wallCacheName = 'codex-pulse-wallpapers-v1';
+  const wallKey = slot => 'https://codex-pulse.invalid/wallpapers/' + wallDB.slotKey(slot);
+  const readCachedWall = async (slot, withBlob = false) => {
+    if (!window.caches) return null;
+    const response = await caches.match(wallKey(slot), { cacheName: wallCacheName });
+    if (!response) return null;
+    const rec = JSON.parse(decodeURIComponent(response.headers.get('x-pulse-wall')));
+    if (withBlob && !rec.deleted) rec.blob = await response.blob();
+    return rec;
+  };
+  const writeCachedWall = async (slot, meta, data = null) => {
+    const cache = await caches.open(wallCacheName);
+    await cache.put(wallKey(slot), new Response(data, { headers: {
+      'Content-Type': meta.mime || 'application/octet-stream',
+      'x-pulse-wall': encodeURIComponent(JSON.stringify(meta))
+    } }));
+  };
+  const withWallLock = (slot, fn) => navigator.locks?.request
+    ? navigator.locks.request('pulse-wall-' + slot, fn) : fn();
+  const WallStore = {
+    open: wallDB.open,
+    slotKey: wallDB.slotKey,
+    async saveSlot(slot, file, thumb = '', version = '', onlyIfEmpty = false) {
+      return withWallLock(slot, async () => {
+        const cached = await readCachedWall(slot).catch(() => null);
+        if (cached && !cached.deleted && onlyIfEmpty) throw new Error('occupied');
+        if (!cached) {
+          try { return await wallDB.saveSlot(slot, file, thumb, version, onlyIfEmpty); }
+          catch (err) {
+            if (err.name === 'ConstraintError' || (onlyIfEmpty && !dbUnavailable)) throw err;
+          }
+        }
+        await writeCachedWall(slot, { slot, thumb, version, mime: file.type,
+          name: String(file.name || '壁纸').slice(0, 80), isVideo: file.type.startsWith('video/'), updatedAt: Date.now() }, file);
+        return true;
+      });
+    },
+    async loadSlot(slot) {
+      const rec = await readCachedWall(slot, true).catch(() => null);
+      if (rec) return rec.deleted ? null : rec;
+      return wallDB.loadSlot(slot);
+    },
+    async deleteSlot(slot) {
+      return withWallLock(slot, async () => {
+        const cached = await readCachedWall(slot).catch(() => null);
+        if (!cached) return wallDB.deleteSlot(slot);
+        // Hide a potentially older indexed copy when the database can't open.
+        await writeCachedWall(slot, { slot, deleted: true });
+        await wallDB.deleteSlot(slot).catch(() => {});
+        return true;
+      });
+    },
+    async listSlots() {
+      const rows = await wallDB.listSlots().catch(() => []);
+      const slots = new Map(rows.map(row => [row.slot, row]));
+      await Promise.all(Array.from({ length: MAX_WALL_SLOTS }, async (_, i) => {
+        const rec = await readCachedWall(i + 1).catch(() => null);
+        if (rec?.deleted) slots.delete(i + 1);
+        else if (rec) slots.set(i + 1, rec);
+      }));
+      return [...slots.values()].sort((a, b) => a.slot - b.slot);
     },
     async save(file) {
       const thumb = await makeWallpaperThumb(file).catch(() => '');
@@ -793,8 +884,11 @@
       if (!mql) return;
       this._mql = mql;
       this._onMql = ev => {
+        const changed = this.systemIsLight !== Boolean(ev.matches);
         this.systemIsLight = Boolean(ev.matches);
         if (this.autoTheme && !this.destroyed) {
+          const bound = this.systemIsLight ? this.wallSlotLight : this.wallSlotDark;
+          if (changed && !this.wallRun && bound && bound !== this.wallSlot) void this.activateWallpaperSlot(bound);
           const res = this.apply();
           this.onSystemThemeChange?.(res);
         }
@@ -838,6 +932,7 @@
       bd.innerHTML = '<div class="cp-wall-grad"></div><canvas class="cp-wall-scene" hidden aria-hidden="true"></canvas><img class="cp-wall-img" hidden alt=""><video class="cp-wall-vid" muted loop playsinline hidden></video><div class="cp-wall-grain"></div><div class="cp-wall-scrim"></div>';
       document.body.prepend(bd);
       this.backdrop = bd;
+      bd.style.setProperty('--cp-original', 1 / window.devicePixelRatio);
       this.sceneCv = bd.querySelector('.cp-wall-scene');
       this.sceneCtx = null;
       this.initSceneGL();
@@ -1018,7 +1113,9 @@
       this._motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
       this._onVis = e => {
         if (this.destroyed) return;
+        if (!this.windowVisible || document.hidden) this.endFade?.();
         if (e?.type === 'change') this.playOnce = false;
+        this.syncWallCycle();
         this.syncVideoPlayback();
         if (!this.windowVisible || document.hidden || this._motion?.matches) {
           if (this.raf) { cancelAnimationFrame(this.raf); this.raf = 0; }
@@ -1114,6 +1211,7 @@
         this._uiBusyUntil = performance.now() + 220;
       };
       this._onUiResize = () => {
+        this.backdrop?.style.setProperty('--cp-original', 1 / window.devicePixelRatio);
         this._vpW = window.innerWidth || 1280;
         this._vpH = window.innerHeight || 720;
         if (!this.destroyed && AMBIENT_SCENES[this.wallpaper]) this._uiBusyUntil = performance.now() + 240;
@@ -1136,7 +1234,7 @@
     async setWallpaperSlot(slotIdx, file) {
       if (!file) return { ok: false, reason: 'empty' };
       if (file.size > MAX_WALL_BYTES) {
-        return { ok: false, reason: 'too-large', maxMb: 25 };
+        return { ok: false, reason: 'too-large', maxMb: MAX_WALL_BYTES / 1048576 };
       }
       if (!/^(?:image\/(?:jpeg|png|webp|avif|gif)|video\/(?:mp4|webm))$/i.test(file.type)) {
         return { ok: false, reason: 'format' };
@@ -1146,7 +1244,8 @@
       if (!thumb) return { ok: false, reason: 'decode' };
       const version = wallVersion();
       try { await WallStore.saveSlot(slot, file, thumb, version); }
-      catch { return { ok: false, reason: 'storage' }; }
+      catch (e) { return { ok: false, reason: e.name === 'QuotaExceededError' ? 'quota'
+        : /SecurityError|NotAllowedError/.test(e.name) ? 'permission' : 'storage' }; }
       this.wallWrites.set(slot, version);
       if (this.onWallHost) {
         const meta = { slot, version, size: file.size, name: file.name || `壁纸 ${slot}`, mime: file.type };
@@ -1162,8 +1261,7 @@
           fr.readAsDataURL(file);
         } catch { local(); }
       }
-      if (this.localUrl) URL.revokeObjectURL(this.localUrl);
-      this.localUrl = URL.createObjectURL(file);
+      this.swapWall(file);
       this.localVersion = version;
       this.localVideo = String(file.type || '').startsWith('video/');
       this.localName = String(file.name || `壁纸 ${slot}`).slice(0, 64);
@@ -1185,13 +1283,76 @@
       return this.wallSlotsMeta || [];
     }
 
-    async activateWallpaperSlot(slotIdx, manual = false) {
+    localLook() {
+      return this.wallpaper === 'custom' && this.localUrl
+        ? wallLook(this.wallLooks?.[this.wallSlot], this.localVersion) : null;
+    }
+
+    // Keep the last decoded frame above the incoming media, including its own
+    // fit and dim settings. Only the top layer fades, so there is no dip to black.
+    swapWall(blob) {
+      const url = URL.createObjectURL(blob);
+      const bd = this.backdrop;
+      const old = bd.querySelector(this.localVideo ? '.cp-wall-vid' : '.cp-wall-img');
+      const w = old.videoWidth || old.naturalWidth, h = old.videoHeight || old.naturalHeight;
+      let layer = this.fadeLayer;
+      if (this.wallpaper === 'custom' && this.localUrl && this.windowVisible && !document.hidden &&
+          !old.hidden && w && h && (this.localVideo ? old.readyState >= 2 : old.complete)) {
+        try {
+          const frame = document.createElement('canvas');
+          const ratio = Math.min(1, 4096 / Math.max(w,h));
+          frame.width = Math.round(w * ratio);
+          frame.height = Math.round(h * ratio);
+          frame.getContext('2d').drawImage(old,0,0,frame.width,frame.height);
+          const style = getComputedStyle(old);
+          for (const k of ['position','inset','width','height','objectFit','filter','zoom']) frame.style[k] = style[k];
+          const dim = document.createElement('div');
+          dim.style.cssText = 'position:absolute;inset:0;background:' + getComputedStyle(bd.querySelector('.cp-wall-scrim')).backgroundColor;
+          layer = document.createElement('div');
+          layer.className = 'cp-wall-fade';
+          layer.style.cssText = 'position:absolute;inset:0;background:' + getComputedStyle(bd).backgroundColor;
+          layer.append(frame,dim);
+        } catch {}
+      }
+      this.endFade?.();
+      if (this.localUrl) URL.revokeObjectURL(this.localUrl);
+      this.localUrl = url;
+      if (!layer) return;
+      bd.append(layer);
+      this.fadeLayer = layer;
+      const cancel = new AbortController();
+      const stop = this.endFade = () => {
+        cancel.abort();
+        clearTimeout(timeout);
+        layer.getAnimations().forEach(a => a.cancel());
+        layer.remove();
+        this.fadeLayer = this.endFade = this.startFade = null;
+      };
+      const timeout = setTimeout(stop, 8000);
+      this.startFade = el => {
+        this.startFade = null;
+        const show = () => requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (cancel.signal.aborted) return;
+          layer.animate([{opacity:1},{opacity:0}], {
+            duration: this._motion?.matches ? 400 : 700, easing:'ease-in-out', fill:'forwards'
+          }).onfinish = () => { if (!cancel.signal.aborted) stop(); };
+        }));
+        const options = { once:true, signal:cancel.signal };
+        el.addEventListener('error',stop,options);
+        if (el === bd.querySelector('.cp-wall-vid')) {
+          if (el.readyState >= 2) show();
+          else el.addEventListener('loadeddata',show,options);
+        } else el.decode().then(show, () => { if (!cancel.signal.aborted) stop(); });
+      };
+    }
+
+    async activateWallpaperSlot(slotIdx, manual = false, current = () => true) {
       const slot = Math.max(1, Math.min(MAX_WALL_SLOTS, Math.round(Number(slotIdx) || 1)));
+      const request = this.wallRequest = {};
       try {
         const rec = await WallStore.loadSlot(slot);
-        if (this.destroyed || !rec || !rec.blob || (!manual && !this.acceptWallVersion(slot, rec.version))) return { ok: false };
-        if (this.localUrl) URL.revokeObjectURL(this.localUrl);
-        this.localUrl = URL.createObjectURL(rec.blob);
+        if (request !== this.wallRequest || !current() || this.destroyed || !rec || !rec.blob || (!manual && !this.acceptWallVersion(slot, rec.version))) return { ok: false };
+        this.swapWall(rec.blob);
         this.localVersion = rec.version || '';
         this.localVideo = String(rec.mime || rec.blob.type || '').startsWith('video/');
         this.localName = String(rec.name || `壁纸 ${slot}`).slice(0, 64);
@@ -1227,6 +1388,57 @@
       return this.wallVideoPaused || (this._motion?.matches && !this.playOnce);
     }
 
+    syncWallCycle() {
+      const vid = this.backdrop?.querySelector('.cp-wall-vid');
+      if (!vid) return;
+      const list = this.wallRun && this.wallpaper === 'custom' && this.localUrl
+        ? this.wallChecks.filter(id => this.wallSlotsMeta.some(s => s.slot === id && this.acceptWallVersion(id, s.version))) : [];
+      const slot = this.wallSlot;
+      const order = this.wallShuffle + '/' + list.join();
+      if (order !== this.cycleOrder) {
+        this.cycleOrder = order;
+        this.cycleBag = list.filter(id => id !== slot);
+      }
+      const live = list.length > 1 && !document.hidden && this.windowVisible && !this.destroyed;
+      const key = live ? [order, this.localUrl, this.wallSeconds, this.videoHold].join('|') : '';
+      if (key === this.cycleKey) return;
+      this.cycleKey = key;
+      clearTimeout(this.cycleTimer);
+      vid.loop = list.length < 2;
+      vid.onended = vid.onerror = null;
+      if (!live) return;
+      let busy = false;
+      const current = () => !this.destroyed && this.cycleKey === key;
+      const next = async () => {
+        if (busy || !current()) return;
+        busy = true;
+        const i = list.indexOf(slot);
+        const targets = list.slice(i + 1).concat(list.slice(0, Math.max(i, 0)));
+        if (this.wallShuffle) {
+          this.cycleBag = this.cycleBag.filter(id => id !== slot);
+          if (!this.cycleBag.length) this.cycleBag = list.slice();
+          const choices = this.cycleBag.filter(id => id !== slot);
+          const id = choices[Math.floor(Math.random() * choices.length)];
+          targets.unshift(...targets.splice(targets.indexOf(id), 1));
+        }
+        for (const id of targets) {
+          if (!current()) return;
+          if ((await this.activateWallpaperSlot(id, false, current)).ok) return;
+        }
+        if (current()) {
+          busy = false;
+          this.cycleTimer = setTimeout(next, 5000);
+        }
+      };
+      if (!list.includes(slot)) this.cycleTimer = setTimeout(next, 0);
+      else if (!this.localVideo) this.cycleTimer = setTimeout(next, this.wallSeconds * 1000);
+      else if (!this.videoHold) {
+        vid.onended = next;
+        vid.onerror = () => { this.cycleTimer = setTimeout(next, 1500); };
+        if (vid.ended || vid.error) this.cycleTimer = setTimeout(next, 0);
+      }
+    }
+
     syncVideoPlayback() {
       const vidEl = this.backdrop?.querySelector('.cp-wall-vid');
       if (!vidEl) return;
@@ -1239,6 +1451,7 @@
     toggleWallVideoPaused() {
       this.wallVideoPaused = !this.videoHold;
       this.playOnce = !this.wallVideoPaused && this._motion?.matches;
+      this.syncWallCycle();
       this.syncVideoPlayback();
       return this.videoHold;
     }
@@ -1264,7 +1477,7 @@
       if (this.destroyed) return false;
       const isLight = PALETTES[this.resolveEffectiveTheme()]?.mode === 'light';
       const bound = isLight ? this.wallSlotLight : this.wallSlotDark;
-      const targetSlot = bound || this.wallSlot || (this.wallSlotsMeta[0]?.slot || 1);
+      const targetSlot = (!this.wallRun && bound) || this.wallSlot || (this.wallSlotsMeta[0]?.slot || 1);
       if (this.wallpaper === 'custom' || bound) {
         const res = await this.activateWallpaperSlot(targetSlot);
         if (res.ok) return true;
@@ -1300,8 +1513,11 @@
       const prevLight = PALETTES[this.resolveEffectiveTheme()]?.mode === 'light';
       const prevWall = this.wallpaper;
       const prevQuality = this.wallQuality;
-      if (cfg.wallpaper && cfg.wallpaper !== prevWall) this.playOnce = false;
-      for (const k of ['theme', 'autoTheme', 'darkTheme', 'lightTheme', 'accent', 'chromaSync', 'radiusTier', 'codeFont', 'ligatures', 'fontScale', 'readingWidth', 'focusMode', 'customCss', 'sidebarBeam', 'rimTone', 'busyRim', 'rimBrightness', 'rimSpeed', 'horizonGlow', 'compact', 'bubbleTint', 'wallpaper', 'wallBlur', 'wallDim', 'convScrim', 'panelOpacity', 'wallSpeed', 'wallInteract', 'wallQuality', 'wallTintByAccent', 'wallSlot', 'wallSlotDark', 'wallSlotLight', 'wallVideoPaused', 'fpsCap']) {
+      if (cfg.wallpaper && cfg.wallpaper !== prevWall) {
+        this.playOnce = false;
+        this.wallRequest = null;
+      }
+      for (const k of ['theme', 'autoTheme', 'darkTheme', 'lightTheme', 'accent', 'chromaSync', 'radiusTier', 'codeFont', 'ligatures', 'fontScale', 'readingWidth', 'focusMode', 'customCss', 'sidebarBeam', 'rimTone', 'busyRim', 'rimBrightness', 'rimSpeed', 'horizonGlow', 'compact', 'bubbleTint', 'wallpaper', 'wallLooks', 'wallBlur', 'wallDim', 'convScrim', 'panelOpacity', 'wallSpeed', 'wallInteract', 'wallQuality', 'wallTintByAccent', 'wallSlot', 'wallSlotDark', 'wallSlotLight', 'wallVideoPaused', 'fpsCap', 'inputOpacity', 'inputBlur', 'wallRun', 'wallSeconds', 'wallChecks', 'wallShuffle']) {
         if (cfg[k] !== undefined) this[k] = cfg[k];
       }
       this.fpsCap = normFpsCap(this.fpsCap);
@@ -1330,7 +1546,7 @@
       const nextLight = PALETTES[this.resolveEffectiveTheme()]?.mode === 'light';
       if (prevLight !== nextLight) {
         const bound = nextLight ? Number(this.wallSlotLight || 0) : Number(this.wallSlotDark || 0);
-        if (bound > 0 && bound !== this.wallSlot) {
+        if (!this.wallRun && bound > 0 && bound !== this.wallSlot) {
           void this.activateWallpaperSlot(bound);
         }
       }
@@ -1459,7 +1675,8 @@
       } else if (!isNative) {
         p.composer = `rgba(${hexToRgb(p.card)}, ${composerAlpha.toFixed(2)})`;
       }
-      const rawConvAlpha = clamp(this.convScrim, 25, 96) / 100;
+      const look = this.localLook();
+      const rawConvAlpha = (look ? look.convScrim : clamp(this.convScrim, 25, 96)) / 100;
       const convAlpha = hasWall
         ? (isCodeWall
           ? (isLight ? Math.max(0.10, Math.min(0.40, rawConvAlpha * 0.36)) : Math.max(0.16, Math.min(0.58, rawConvAlpha * 0.64)))
@@ -1498,8 +1715,8 @@
           [data-pulse-right-panel="1"],
           [data-pulse-right-tabbar="1"] {
             background-color: ${natCanvas} !important;
-            backdrop-filter: ${!isCodeWall ? 'blur(14px)' : 'none'} !important;
-            -webkit-backdrop-filter: ${!isCodeWall ? 'blur(14px)' : 'none'} !important;
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
           }
           [data-pulse-panel-opaque="1"] {
             background-color: ${isLight ? '#f9f9fb' : '#16161a'} !important;
@@ -1585,8 +1802,8 @@
             background-size: 100% 1px${topMist !== 'none' ? ', 100% 100%' : ''} !important;
             background-position: 0 0${topMist !== 'none' ? ', 0 0' : ''} !important;
             background-repeat: no-repeat !important;
-            backdrop-filter: ${hasWall && !isCodeWall ? 'blur(14px)' : 'none'} !important;
-            -webkit-backdrop-filter: ${hasWall && !isCodeWall ? 'blur(14px)' : 'none'} !important;
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
             border-left: 1px solid ${p.border} !important;
             box-shadow: inset 0 1px 0 ${isLight ? 'rgba(255,255,255,0.75)' : 'rgba(255,255,255,0.045)'} !important;
           }
@@ -2262,10 +2479,10 @@
             const sBaseRgb = hexToRgb(sBase);
             const sTintRgb = hexToRgb(wallTint?.accent || resolvedAccent);
             const sLowFx = hasWall && qSpec.glassBlur === 'none';
-            const sAlpha = hasWall
+            const sAlpha = look ? convAlpha.toFixed(2) : hasWall
               ? Math.max(0.56, Math.min(0.88, convAlpha + 0.08)).toFixed(2)
               : '0.96';
-            const sBgImg = sLowFx
+            const sBgImg = sLowFx || look
               ? 'none'
               : (isLight
                 ? `linear-gradient(90deg,transparent 12%,rgba(255,255,255,0.72) 50%,transparent 88%),radial-gradient(ellipse 80% 42% at 50% -10%,rgba(${sTintRgb},0.045),transparent 70%),linear-gradient(180deg,rgba(255,255,255,0.34),transparent 30%)`
@@ -2279,8 +2496,8 @@
             background-size: 100% 1px, 100% 100%, 100% 100% !important;
             background-position: 0 0, 0 0, 0 0 !important;
             background-repeat: no-repeat !important;
-            backdrop-filter: ${hasWall && !isCodeWall && !sLowFx ? 'blur(14px)' : 'none'} !important;
-            -webkit-backdrop-filter: ${hasWall && !isCodeWall && !sLowFx ? 'blur(14px)' : 'none'} !important;
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
             box-shadow: inset 1px 0 0 ${sBorderEdge}, inset 0 1px 0 ${isLight ? 'rgba(255,255,255,0.82)' : 'rgba(255,255,255,0.05)'} !important;
             color: ${p.fg} !important;
           }
@@ -2616,22 +2833,54 @@
         `);
       }
 
+      // The desktop may put bg-surface on main itself. Keep the sidebar tint
+      // off its full-window parent and apply the canvas mask exactly once.
+      rules.push(`
+        #root aside:is(.app-shell-left-panel,.left-nav){border-radius:0 var(--radius-xl-base,12px) var(--radius-xl-base,12px) 0!important}
+        #root :is(main[id],div).rounded-s-xl-base.bg-surface{border-radius:var(--radius-xl-base,12px) 0 0 var(--radius-xl-base,12px)!important}
+      `);
+      const sidebar = look && document.querySelector('#root aside.app-shell-left-panel');
+      if (sidebar !== this.titleSide) {
+        this.titleObserver?.disconnect();
+        this.titleSide = sidebar;
+        this.titleObserver = sidebar && new ResizeObserver(() => {
+          document.documentElement.style.setProperty('--cp-side-w', sidebar.getBoundingClientRect().width + 'px');
+        });
+        if (sidebar) this.titleObserver.observe(sidebar);
+        else document.documentElement.style.removeProperty('--cp-side-w');
+      }
+      if (look) {
+        const bg = isNative ? (isLight ? '#f9f9fb' : '#111114') : p.canvas;
+        const side = `rgba(${hexToRgb(isNative ? bg : p.sidebar)},${sideAlpha})`;
+        const chat = `rgba(${hexToRgb(bg)},${convAlpha})`;
+        rules.push(`
+          #root .shell-debug-panel-margins {background:transparent!important}
+          #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"] {background:linear-gradient(90deg,${side} var(--cp-side-w,0px),${chat} var(--cp-side-w,0px))!important;color:${isNative ? 'inherit' : p.fg}!important}
+          #root aside:is(.app-shell-left-panel,.left-nav) {background-color:${side}!important}
+          #root :is(main[id],div).rounded-s-xl-base.bg-surface {background:${chat}!important;backdrop-filter:none!important}
+          #root .rounded-s-xl-base[class*="backing-"]::before {background:transparent!important}
+          #codex-pulse-backdrop {background:${bg}}
+        `);
+      }
+      const pad = look ? (look.fit === 'cover' ? look.wallBlur * 2 : 0) : 24;
+      const dim = (look?.wallDim ?? this.wallDim) / 100;
       rules.push(`
         #codex-pulse-backdrop{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden;contain:strict;transform:translateZ(0);opacity:${hasWall ? 1 : 0};transition:opacity .28s ease}
         #codex-pulse-backdrop .cp-wall-grad,#codex-pulse-backdrop .cp-wall-scene,#codex-pulse-backdrop .cp-wall-img,#codex-pulse-backdrop .cp-wall-vid{
-          position:absolute;inset:-24px;width:calc(100% + 48px);height:calc(100% + 48px);object-fit:cover;
-          filter:${isCodeWall ? 'none' : `blur(${Math.round(this.wallBlur)}px)`};
+          position:absolute;inset:${-pad}px;width:calc(100% + ${pad * 2}px);height:calc(100% + ${pad * 2}px);object-fit:${look?.fit || 'cover'};
+          zoom:${look?.fit === 'scale-down' ? 'var(--cp-original)' : 1};
+          filter:${look?.wallBlur ? `blur(${look.wallBlur}px)` : 'none'};
         }
         #codex-pulse-backdrop .cp-wall-scene{inset:0;width:100%;height:100%;filter:none;transform:translateZ(0)}
         #codex-pulse-backdrop .cp-wall-grain{
-          display:${isSceneWall ? 'none' : 'block'};
+          display:${isSceneWall || look ? 'none' : 'block'};
           position:absolute;inset:0;opacity:${isLight ? 0.03 : 0.045};
           background-image:radial-gradient(rgba(255,255,255,0.65) 0.5px, transparent 0.5px);
           background-size:3px 3px;
         }
         #codex-pulse-backdrop .cp-wall-scrim{
           position:absolute;inset:0;
-          background:${isCodeWall ? 'transparent' : (isLight ? `rgba(245,242,234,${(this.wallDim / 100 * 0.55).toFixed(2)})` : `rgba(5,9,16,${(this.wallDim / 100 * 0.85).toFixed(2)})`)};
+          background:${isCodeWall || !dim ? 'transparent' : `rgba(5,9,16,${dim})`};
         }
         ${hasWall ? `
           header, [data-thread-header], [class*="PageHeader-"], [class*="ThreadHeader-"] {
@@ -2644,6 +2893,17 @@
         ` : ''}
       `);
 
+      if (this.inputOpacity != null || this.inputBlur != null) {
+        const bg = isNative ? (isLight ? '#ffffff' : '#19191c') : p.card;
+        const blur = this.inputBlur ? 'blur(' + this.inputBlur + 'px)' : 'none';
+        rules.push(`
+          #root :is([data-pulse-composer="true"],[data-pulse-secondary-composer="1"]){
+            ${this.inputOpacity == null ? '' : 'background:rgba(' + hexToRgb(bg) + ',' + this.inputOpacity / 100 + ')!important;'}
+            ${this.inputBlur == null ? '' : 'backdrop-filter:' + blur + '!important;-webkit-backdrop-filter:' + blur + '!important;'}
+          }
+          ${this.inputOpacity == null ? '' : '#root [data-pulse-composer-wrap="1"]::before{display:none!important}'}
+        `);
+      }
       const nextStyleText = rules.join('\n');
       if (this._lastStyleText !== nextStyleText || !this.styleEl.textContent) {
         this._lastStyleText = nextStyleText;
@@ -2680,7 +2940,8 @@
           if (vidEl.src !== this.localUrl) vidEl.src = this.localUrl;
           this.syncVideoPlayback();
         } else {
-          vidEl.pause(); vidEl.hidden = true; imgEl.hidden = false; imgEl.src = this.localUrl;
+          vidEl.pause(); vidEl.hidden = true; imgEl.hidden = false;
+          if (imgEl.src !== this.localUrl) imgEl.src = this.localUrl;
         }
       } else {
         if (this.sceneCv) this.sceneCv.hidden = true;
@@ -2689,6 +2950,9 @@
         gradEl.style.background = wallCss || 'none';
       }
 
+      if (look) this.startFade?.(this.localVideo ? vidEl : imgEl);
+      else this.endFade?.();
+      this.syncWallCycle();
       this.horizonEl.hidden = !this.horizonGlow || isNative;
       this.horizonEl.dataset.light = String(isLight);
       this.horizonEl.style.setProperty('--cp-horizon-ac', resolvedAccent);
@@ -3489,6 +3753,10 @@
     }
 
     destroy() {
+      this.endFade?.();
+      clearTimeout(this.cycleTimer);
+      this.titleObserver?.disconnect();
+      document.documentElement.style.removeProperty('--cp-side-w');
       this.destroyed = true;
       this.syncCaption(null);
       if (this.raf) cancelAnimationFrame(this.raf);
@@ -3552,6 +3820,7 @@
   }
 
   window.__CodexPulseSurface = {
+    wallLook, wallIds,
     isDrawDue,
     wallVersion,
     PALETTES,

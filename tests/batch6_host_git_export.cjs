@@ -614,11 +614,11 @@ async function withTempDir(prefix, fn) {
     const reference = buildMod.createBuildContext(true, true);
     assert.ok(lookup.size > 0 && packedBuild.bundle.includes(aliases.header));
     sources.forEach((args, index) => {
-      // A single-element array [$zN] can contain a literal alias. Expand member
+      // A single-element array can contain a literal alias. Expand member
       // keys first, then expand any remaining values within their original brackets.
       const restored = interned.minifySafe(...args)
-        .replace(/(\?\.)?(\[\$z\w+\])/g, (raw, op, name) => lookup.has(name) ? (op ? '?' : '') + lookup.get(name) : raw)
-        .replace(/\$z\w+/g, name => lookup.get(name) || name);
+        .replace(/(\?\.)?(\[\$\w+\])/g, (raw, op, name) => lookup.has(name) ? (op ? '?' : '') + lookup.get(name) : raw)
+        .replace(/\$\w+/g, name => lookup.get(name) || name);
       assert.ok(restored === reference.minifySafe(...args), 'literal alias round trip: ' + packedBuild.units[index]);
     });
     const sample = 'obj.length + obj?.length + obj.fillRect(1) + "obj.length" + /x.length/.source';

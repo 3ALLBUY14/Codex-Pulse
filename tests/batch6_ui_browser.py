@@ -275,6 +275,8 @@ def run(page, snapshot):
           hasListBtn: Boolean(pop.querySelector('[data-pv-gitall]')),
           hasInjectedImg: Boolean(pop.querySelector('img')),
           dockDiff: (sh.querySelector('#pulse-right-dock [data-prd-diff]')?.innerText || '').trim(),
+          diffHidden: dockEl.querySelector('.prd-diff').hidden,
+          hint: dockEl.querySelector('[data-prd-act="git"]').title,
           dockFCount: (sh.querySelector('#pulse-right-dock [data-prd-fcount]')?.innerText || '').trim(),
           tplDiff: api.expandPromptTemplate('{{diff_stat}}'),
           tplFiles: api.expandPromptTemplate('{{changed_files}}')
@@ -347,11 +349,12 @@ def run(page, snapshot):
     er = git_ui_res['error']
     assert '未能获取' in er['kicker'] and '工作区干净' not in er['kicker'], er
     assert '未能获取' in er['empty'] and '工作区干净' not in er['empty'], er
-    assert '未能获取' in er['dockDiff'] and '无改动' not in er['dockDiff'], er
+    assert er['diffHidden'] and not er['dockDiff'] and '超时' in er['hint'] and '<img' not in er['hint'], er
     assert er['rows'] == 0 and not er['hasReviewBtn'] and not er['hasInjectedImg'], er
     assert '未能获取' in er['tplDiff'] and '无未提交改动' not in er['tplDiff'], er
 
     cl = git_ui_res['clean']
+    assert not cl['diffHidden'] and not cl['hint'] and cl['dockDiff'], cl
     assert '工作区干净' in cl['kicker'] and '工作区干净' in cl['empty'] and cl['rows'] == 0, cl
 
     cad = git_ui_res['cleanAfterDirty']
@@ -361,3 +364,114 @@ def run(page, snapshot):
     leg = git_ui_res['legacyNoOk']
     assert '2 个改动' in leg['kicker'] and leg['rows'] == 2, leg
     print('PASS Batch 8i Git UI large-count truncation, stale/error states, clean-after-dirty & legacy compat:', git_ui_res)
+
+    page.evaluate("""snap => {
+      const sh = document.getElementById('codex-pulse-root').shadowRoot;
+      const dock = sh.getElementById('pulse-right-dock');
+      const detail = dock.querySelector('[data-prd-sub]');
+      const diff = dock.querySelector('.prd-diff');
+      const btn = dock.querySelector('[data-prd-act="git"]');
+      const folderName = 'nb-workbench-redesign-' + 'very-long-project-name-'.repeat(5);
+      const title = '给启动器定制外观'.repeat(12);
+      const s = structuredClone(snap);
+      Object.assign(s.session, {threadId:'11111111-2222-4333-8444-555555555511', folderName, title,
+        cwd:'D:/qa/compact', activePhase:'idle', activeTurn:false, waitingForInput:false});
+      s.git = {folderName, cwd:s.session.cwd, ok:false, error:'not-git-repo', dirtyCount:0};
+      const check = (ok,msg) => {if(!ok) throw Error(msg)};
+      const update = () => {__codexPulseUpdate(structuredClone(s)); __codexPulseRefresh()};
+      update();
+      const bar = document.getElementById('pulse-composer-gitbar');
+      check(!bar.hidden && bar.textContent.includes(folderName) && !bar.querySelector('.pg-dirty'), 'keep project only');
+      check(btn.offsetWidth && diff.hidden && !diff.textContent && btn.title.includes('不是 Git 仓库'), 'Git action and hover');
+      for (const phase of ['idle','completed']) {
+        s.session.activePhase=phase;update();
+        const style=getComputedStyle(detail);
+        check(detail.textContent===folderName && detail.title===title, 'project and full title');
+        check(detail.offsetWidth>0 && detail.scrollWidth>detail.clientWidth &&
+          detail.offsetHeight<=Math.ceil(parseFloat(style.lineHeight)) && style.textOverflow==='ellipsis', 'single line project');
+      }
+      s.git=null;update();
+      check(diff.hidden && !diff.textContent && btn.title.includes('暂无'), 'no false clean status');
+      s.git={ok:true, folderName, branch:'main', cwd:s.session.cwd, dirtyCount:3};
+      s.session.activePhase='thinking';s.session.activeTurn=true;
+      s.session.contextHealth={advice:'正在处理当前会话的上下文提示'.repeat(3)};
+      update();
+      check(!diff.hidden && diff.textContent.includes('3') && !btn.title && bar.querySelector('.pg-dirty'), 'Git recovery');
+      check(!detail.hasAttribute('data-project') && detail.textContent===s.session.contextHealth.advice && detail.title!==title, 'active detail restored');
+      __codexPulseUpdate(snap);
+    }""", snapshot)
+    print('PASS Compact Git fallback, hover, project title, idle/completed and live recovery')
+
+    page.evaluate("""(snap) => {
+      const api = window.__codexPulseApi, sh = document.getElementById('codex-pulse-root').shadowRoot;
+      const s = structuredClone(snap);
+      const check = (value, msg) => { if (!value) throw Error(msg); };
+      s.tools = {totalCalls:120, errorCalls:1, byAction:[
+        {name:'读取文件', names:['exec'], count:97, avgMs:1931},
+        {name:'等待执行结果', names:['wait'], count:11, avgMs:243},
+        {name:'修改文件', names:['exec'], count:5, avgMs:721, errors:1},
+        {name:'向你提问', names:['request_user_input_async'], count:3, avgMs:62},
+        {name:'定时等待', names:['sleep'], count:3, avgMs:12873},
+        {name:'运行测试', names:['exec'], count:1, avgMs:null}],
+        recent:[
+          {name:'exec', label:'读取文件 · workbench-modal.js', durationMs:3698, ok:true},
+          {name:'exec', label:'修改文件 · '+'file-'.repeat(10)+'test.js', durationMs:null, ok:false},
+          {name:'wait', label:'等待执行结果', durationMs:28, ok:true},
+          {name:'exec', label:'运行测试 · codex_data.cjs', durationMs:3633, ok:true},
+          {name:'exec', label:'搜索代码 · pulse-plugin.js', durationMs:27, ok:true}]};
+      __codexPulseUpdate(s);
+      api.openModal('tasks:ledger');
+      const rows = [...sh.querySelectorAll('.pm-tool-row')];
+      check(rows.length===6 && rows[0].textContent.includes('平均 1.93 秒'), 'average');
+      check(rows[3].textContent.includes('2.5%') && rows[3].querySelector('i').style.width==='2.5%', 'share');
+      check(rows[3].title.includes('request_user_input_async') && !rows[3].textContent.includes('request_user_input_async'), 'friendly names');
+      const recent = [...sh.querySelectorAll('.pm-tool-ritem')];
+      check(recent[0].textContent.includes('workbench-modal.js') && recent[0].textContent.includes('3.7 秒'), 'action & time');
+      check(recent[1].textContent.includes('失败') && recent[1].querySelector('.pm-tool-rdur').textContent==='—', 'missing duration');
+      check(recent[1].scrollWidth <= recent[1].clientWidth && recent[1].title.includes('test.js'), 'long label');
+      sh.querySelector('.pm-tool-more').open = true;
+      __codexPulseUpdate(structuredClone(s));
+      check(sh.querySelector('.pm-tool-more').open, 'keep expanded');
+      sh.querySelector('.pm-tool-more').open = false;
+    }""", snapshot)
+    page.evaluate("""snap => {
+      __codexPulseUpdate({...snap, tools:{totalCalls:1,byName:[{name:'exec',count:1}],recent:[{name:'sleep'}]}});
+      const sh = document.getElementById('codex-pulse-root').shadowRoot;
+      if (!sh.querySelector('.pm-tool-rname').textContent.includes('定时等待')) throw Error('legacy tool');
+      __codexPulseApi.closeModal();
+      __codexPulseUpdate(snap);
+    }""", snapshot)
+    print('PASS tool ledger')
+
+    page.evaluate("""async () => {
+      const api = __codexPulseApi, store = __CodexPulseSurface.WallStore;
+      const sh = document.getElementById('codex-pulse-root').shadowRoot;
+      api.openModal('atelier:wallpaper');
+      sh.querySelector('[data-wall-tab=slots]').click();
+      const old = indexedDB.open;
+      const check = (v,msg) => {if (!v) throw Error(msg)};
+      const file = new File([await new Promise(r=>document.createElement('canvas').toBlob(r))], '测试壁纸.png', {type:'image/png'});
+      const dt=new DataTransfer(); dt.items.add(file);
+      const input=sh.querySelector('#pm-wall-file');
+      let slot;
+      try {
+        indexedDB.open = () => {
+          const req={error:new DOMException('Internal error opening backing store', 'UnknownError')};
+          setTimeout(()=>req.onerror?.(),1);
+          return req;
+        };
+        input.files=dt.files;
+        input.dispatchEvent(new Event('change', {bubbles:true}));
+        for(let i=0;i<100;i++) {
+          slot=api.getWallpaperSlots().find(x=>x.name===file.name);
+          if(slot) break;
+          await new Promise(r=>setTimeout(r,25));
+        }
+        check(slot?.thumb && api.getState().wallpaper==='custom','PNG fallback import');
+        const item=await store.loadSlot(slot.slot);
+        check(item.blob.size===file.size && item.name===file.name,'PNG byte size and name');
+        const collision=await store.saveSlot(slot.slot,file,'','incoming',true).then(()=>false,()=>true);
+        check(collision && (await store.loadSlot(slot.slot)).version===slot.version,'late reply must not replace fallback');
+      } finally { indexedDB.open=old; api.closeModal() }
+    }""")
+    print('PASS wallpaper fallback when IndexedDB cannot open')

@@ -9,6 +9,7 @@ from clipboard_browser import run as test_clipboard
 from queue_draft_browser import run as test_queue_drafts
 from layout_batch5_browser import run as test_layout_batch5
 from batch6_ui_browser import run as test_batch6_ui
+from wallpaper_look_browser import run as test_wallpaper_look
 from ime_guard_batch8g_browser import run as test_ime_guard_batch8g
 from side_chat_batch9b_browser import run as test_side_chat_batch9b
 from inline_fit_batch9f_browser import run as test_inline_fit_batch9f
@@ -963,10 +964,10 @@ with sync_playwright() as p:
       // 9e. Overview Compute Health (default folded summary -> click expands hotspots) + Quota Deplete ETA (pulse:live sub-view)
       api.openModal('pulse:live');
       const pulseCollapsedTxt = sh.getElementById('pulse-modal')?.innerText || '';
-      const hasHealth = pulseCollapsedTxt.includes('算力体检与异常热点') && pulseCollapsedTxt.includes('第 5 轮陡增 +42K') && pulseCollapsedTxt.includes('预计周四 18:00 见底');
+      const hasHealth = pulseCollapsedTxt.includes('上下文与工具调用') && pulseCollapsedTxt.includes('第 5 轮陡增 +42K') && pulseCollapsedTxt.includes('预计周四 18:00 见底');
       sh.querySelector('[data-toggle-health-card]')?.click();
       const pulseTxt = sh.getElementById('pulse-modal')?.innerText || '';
-      const hasErrHotspot = pulseTxt.includes('run_shell') && pulseTxt.includes('40%');
+      const hasErrHotspot = pulseTxt.includes('执行终端命令') && !pulseTxt.includes('run_shell') && pulseTxt.includes('40%');
       sh.querySelector('[data-toggle-health-card]')?.click();
       const tabCountStill4 = sh.querySelectorAll('.pm-tabbar button').length === 4;
 
@@ -2373,7 +2374,7 @@ with sync_playwright() as p:
         sbSheenOff,
         tfCountOn,
         tfHasSteps: tfTxtTotal.includes('3步') && tfTxtTotal.includes('64.0K'),
-        tfBillableSwitched: tfTxtBillable.includes('6.0K 净'),
+        tfBillableSwitched: tfTxtBillable.includes('6.0K Token（不含缓存）'),
         tfCountOff,
         cycDefaultFolded,
         cycBarsExpanded,
@@ -2546,6 +2547,7 @@ with sync_playwright() as p:
 
     for regression in (test_queue_drafts, test_clipboard, test_layout_batch5, test_batch6_ui, test_ime_guard_batch8g, test_side_chat_batch9b, test_inline_fit_batch9f, test_composer_surface, test_sidebar_badges_19a, test_grill_me_19b,
                        test_audit_regressions, test_review_choices, test_diff_actions, test_companion_walk, test_task_orb, test_asset_menu,
+                       lambda pg, s: test_wallpaper_look(pg, s, src),
                        lambda pg, s: test_metrics(pg, s, src),
                        lambda pg, s: test_late_landing(pg, s, src),
                        lambda pg, s: test_persistence(pg, s, src), lambda pg, s: test_nav_rim(pg, s, src),

@@ -7,6 +7,24 @@
   const clamp = (v, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, Number.isFinite(Number(v)) ? Number(v) : lo));
   const ic = (name, size = 14) => window.__CodexPulseIcons?.ic(name, size) || '';
 
+  const { shortToolName, activeAction, toolDuration } = window.__CodexPulseOptics;
+  const slotNo = n => String(n).padStart(2, '0');
+
+  function toolStatRow(tc, total, byAction) {
+    const pct = clamp(tc.count / total * 100);
+    const share = pct > 0 && pct < 0.1 ? '&lt;0.1' : Math.round(pct * 10) / 10;
+    const label = byAction ? tc.name : shortToolName(tc.name);
+    const names = tc.names?.join('、') || tc.name;
+    return `<div class="pm-tool-row" title="${esc(label)} · ${esc(names)}">
+      <div class="pm-tool-top">
+        <b>${esc(label)}${tc.errors ? ` <em class="pm-tool-err">失败 ${Number(tc.errors)} 次</em>` : ''}</b>
+        <span>${Number(tc.count)} 次 · ${share}%</span>
+        <span>平均 ${toolDuration(tc.avgMs)}</span>
+      </div>
+      <div class="pm-tool-bar"><i style="width:${pct}%"></i></div>
+    </div>`;
+  }
+
   const LEGACY_PROMPT_ICON = { '🔍': 'search', '📐': 'compass', '🧪': 'flask', '🧹': 'compress', '📋': 'clipboard', '✦': 'sparkles', '⤓': 'download' };
   const promptIconSvg = (rawIcon, size = 13) => {
     const key = LEGACY_PROMPT_ICON[rawIcon] || (window.__CodexPulseIcons?.PATHS?.[rawIcon] ? rawIcon : 'sparkles');
@@ -98,19 +116,19 @@
     let depleteClock = null;
     let gapMinutes = 0;
     let headline = `重置时预计余 ${Math.round(remPct)}%`;
-    let advice = `余量极充裕 · 安全上限 ${safeRate}${unitLabel}`;
+    let advice = `余量极充裕 · 建议用量 ${safeRate}${unitLabel}`;
     if (isSampling) {
       status = 'sampling';
       projectedRemainAtReset = remPct;
       headline = '新周期采样中 · 余量充裕';
-      advice = `安全上限 ${safeRate}${unitLabel}`;
+      advice = `建议用量 ${safeRate}${unitLabel}`;
     } else if (burnRate > 0.1) {
       const projUse = burnRate * realRemUnits;
       const applyOk = () => {
         projectedRemainAtReset = Math.max(0, Math.round((remPct - projUse) * 10) / 10);
         status = projectedRemainAtReset >= 25 ? 'abundant' : (projectedRemainAtReset >= 8 ? 'steady' : 'tight');
         headline = `重置时预计余 ${Math.round(projectedRemainAtReset)}%`;
-        advice = projectedRemainAtReset >= 25 ? `可放心提速 · 安全上限 ${safeRate}${unitLabel}` : `保持当前节奏 · 安全上限 ${safeRate}${unitLabel}`;
+        advice = projectedRemainAtReset >= 25 ? `可放心提速 · 建议用量 ${safeRate}${unitLabel}` : `保持当前节奏 · 建议用量 ${safeRate}${unitLabel}`;
       };
       if (projUse <= remPct) {
         applyOk();
@@ -743,7 +761,7 @@
                 <div class="cphs-pane">
                   <div class="cphs-phead">
                     <strong>项目算力</strong>
-                    <small>${tel.sessionCount || 0} 会话${tel.subagentTotalCount ? ` · ${tel.subagentTotalCount} 子代理` : ''} · 已省 ${esc(savedCost)}</small>
+                    <small>${tel.sessionCount || 0} 会话${tel.subagentTotalCount ? ` · ${tel.subagentTotalCount} 子代理` : ''} · 约省 ${esc(savedCost)}</small>
                   </div>
                   <div class="cphs-proj-list">
                     ${projects.length ? projects.map(pr => `
@@ -900,12 +918,73 @@
       };
       window.addEventListener('blur', stop);
 
+      // Move only the presentation order. Blob keys, bindings and looks stay stable.
+      this.modal.addEventListener('pointerdown', e => {
+        const card = e.target.closest('.has-media .pm-slot-main');
+        if (!card || e.button || !e.isPrimary || this.endSort) return;
+        const id = e.pointerId, from = card.parentElement, body = this.body;
+        let x = e.clientX, y = e.clientY, target, frame, ghost;
+        const update = () => {
+          const b = body.getBoundingClientRect();
+          body.scrollTop += y < b.top + 45 ? -7 : y > b.bottom - 45 ? 7 : 0;
+          const r = from.getBoundingClientRect();
+          ghost.style.transform = `translate(${x - r.left - r.width / 2}px,${y - r.top - 28}px)`;
+          const over = this.shadow.elementFromPoint(x,y)?.closest('.pm-slot-cell.has-media');
+          if (over !== target) {
+            target?.removeAttribute('data-dragover');
+            target = over;
+            if (target && target !== from) target.dataset.dragover = '1';
+          }
+          frame = requestAnimationFrame(update);
+        };
+        const hold = setTimeout(() => {
+          if (!from.isConnected) return finish();
+          card.setPointerCapture(id);
+          ghost = card.cloneNode(true);
+          ghost.removeAttribute('data-wall-slot-pick');
+          ghost.classList.add('pm-ghost');
+          from.append(ghost);
+          from.classList.add('sorting');
+          update();
+        }, 380);
+        const move = ev => {
+          if (ev.pointerId !== id) return;
+          x = ev.clientX; y = ev.clientY;
+          if (!ghost && Math.hypot(x - e.clientX, y - e.clientY) > 7) finish();
+        };
+        const abort = new AbortController();
+        const finish = this.endSort = ev => {
+          if (ev?.pointerId != null && ev.pointerId !== id) return;
+          abort.abort();
+          this.endSort = null;
+          clearTimeout(hold);
+          cancelAnimationFrame(frame);
+          if (!ghost) return;
+          ghost.remove();
+          from.classList.remove('sorting');
+          target?.removeAttribute('data-dragover');
+          const drop = ev?.type === 'pointerup' && this.shadow.elementFromPoint(ev.clientX,ev.clientY)?.closest('.pm-slot-cell.has-media');
+          if (drop && drop !== from) {
+            const order = this.getPrefs().wallOrder.slice();
+            const a = +from.dataset.wallDropSlot, b = +drop.dataset.wallDropSlot;
+            order.splice(order.indexOf(b),0,...order.splice(order.indexOf(a),1));
+            this.updatePrefs({ wallOrder: order });
+          }
+          this.render();
+        };
+        for (const type of ['pointermove','pointerup','pointercancel','blur'])
+          window.addEventListener(type,type === 'pointermove' ? move : finish,{ signal:abort.signal });
+      });
+
       const storeWallpaper = async (f, slot) => {
         const res = await this.onUploadWallpaper?.(f, slot);
         if (res?.ok) this.wallTab = 'slots';
-        this.wallNotice = res?.ok ? `已存入 0${slot} 槽位「${f.name.slice(0, 16)}」${f.size > 12 * 1024 * 1024 ? ' · 超过 12 MiB，仅当前工作台保存' : ''}`
-          : res?.reason === 'too-large' ? '壁纸超过 25 MiB 限制'
-          : res?.reason === 'storage' ? '壁纸保存失败，请检查本机存储空间'
+        this.wallNotice = res?.ok ? `已存入暗房「${f.name.slice(0, 16)}」${f.size > 12 * 1024 * 1024 ? ' · 超过 12 MiB，仅当前工作台保存' : ''}`
+          : res?.reason === 'too-large' ? '壁纸超过 40 MiB，请缩小文件后重试'
+          : res?.reason === 'decode' ? (f.type.startsWith('video/') ? '视频无法解码，请尝试 H.264 格式的 MP4 或 WebM' : '图片无法解码，请换用 PNG 或 JPEG')
+          : res?.reason === 'quota' ? '壁纸保存失败，本机可用存储空间不足'
+          : res?.reason === 'permission' ? '壁纸保存失败，当前窗口没有本地存储权限'
+          : res?.reason === 'storage' ? '壁纸保存失败，本地存储不可用，请重启 Codex 后重试'
           : '无法读取壁纸，请选择有效图片或 MP4、WebM 视频';
         this.onNotify?.({ icon: res?.ok ? 'check' : 'alert', tone: res?.ok ? 'ok' : 'warn', text: this.wallNotice });
         this.render();
@@ -946,7 +1025,7 @@
         const usedSet = new Set([...slots, ...mirrors.filter(s => !s.backupOnly)].map(s => s.slot));
         let slot = Number(dz.dataset.wallDropSlot || 0);
         if (!slot) {
-          for (let i = 1; i <= 6; i++) { if (!usedSet.has(i)) { slot = i; break; } }
+          slot = this.getPrefs().wallOrder.find(i => !usedSet.has(i));
           if (!slot) {
             this.wallNotice = '槽位已满，请拖到要替换的槽位';
             this.render();
@@ -1190,6 +1269,12 @@
           triggerFlip(`button[data-wallquality-pick="${q}"]`);
           return;
         }
+        if (btn.dataset.wallFit) {
+          const look = this.getSurfaceState().localLook;
+          if (look) this.updatePrefs({ localLook: { ...look, fit: btn.dataset.wallFit } });
+          this.render();
+          return;
+        }
         if (btn.dataset.wallTab) {
           const wt = btn.dataset.wallTab;
           this.wallTab = wt;
@@ -1241,6 +1326,32 @@
           triggerFlip(`button[data-scale-pick="${sc}"]`);
           return;
         }
+        if (btn.dataset.shuffle != null) {
+          this.updatePrefs({ wallShuffle: btn.dataset.shuffle === '1' });
+          this.render();
+          return;
+        }
+        if (btn.hasAttribute('data-wall-start')) {
+          const p = this.getPrefs();
+          if (p.wallRun) {
+            this.updatePrefs({wallRun:false});
+            this.render();
+          } else {
+            const checks = p.wallChecks.filter(id => this.getWallpaperSlots().some(s => s.slot === id));
+            const first = checks[p.wallShuffle ? Math.floor(Math.random()*checks.length) : 0];
+            void this.onActivateWallpaperSlot(first).then(res => {
+              if (res?.ok) this.updatePrefs({wallRun:true});
+              this.wallNotice = res?.ok ? '' : '壁纸暂时无法读取';
+              this.render();
+            });
+          }
+          return;
+        }
+        if (btn.hasAttribute('data-glass-reset')) {
+          this.updatePrefs({inputOpacity:null,inputBlur:null,dockOpacity:null,dockBlur:null});
+          this.render();
+          return;
+        }
         if (btn.dataset.wallSlotPick != null) {
           const slot = Number(btn.dataset.wallSlotPick);
           const has = (this.getWallpaperSlots?.() || []).some(s => s.slot === slot);
@@ -1263,7 +1374,7 @@
         if (btn.dataset.wallSlotDel != null) {
           const slot = Number(btn.dataset.wallSlotDel);
           void Promise.resolve(this.onDeleteWallpaperSlot?.(slot)).then(res => {
-            this.wallNotice = res?.ok ? `已移除 0${slot} 号暗房槽位` : '删除失败，请重试';
+            this.wallNotice = res?.ok ? `已移除壁纸` : '删除失败，请重试';
             this.render();
           });
           return;
@@ -1437,7 +1548,7 @@
           }
           this.onCommand?.({ type: 'lockSession', threadId: tid });
           if (this.telemetry) this.telemetry.lockedThreadId = tid;
-          this.onNotify?.({ icon: tid ? 'lock' : 'unlock', tone: 'info', text: tid ? '已锁定目标遥测视角' : '已解除锁定，恢复当前主会话视角' });
+          this.onNotify?.({ icon: tid ? 'lock' : 'unlock', tone: 'info', text: tid ? '已固定此会话的统计数据' : '已解除锁定，恢复跟随当前会话' });
           this.render();
           return;
         }
@@ -1598,7 +1709,9 @@
           const sc = SCENE_PRESETS?.[btn.dataset.scenePreset];
           if (sc?.patch) {
             this.themeNotice = `已应用「${sc.name}」场景预设`;
-            this.updatePrefs(sc.patch);
+            const patch = { ...sc.patch };
+            if (!this.getPrefs().themeWall) delete patch.wallpaper;
+            this.updatePrefs(patch);
             this.render();
           }
           return;
@@ -1621,7 +1734,7 @@
         }
         if (btn.hasAttribute('data-recheck-health')) {
           this.render();
-          this.onNotify?.({ icon: 'pulse', tone: 'info', text: '已完成宿主 5 大锚点实时体检' });
+          this.onNotify?.({ icon: 'pulse', tone: 'info', text: '已检查插件与 Codex 界面的兼容性' });
           return;
         }
         if (btn.hasAttribute('data-copy-diag')) {
@@ -1730,7 +1843,13 @@
 
       this.modal.addEventListener('change', e => {
         const el = e.target;
-        if (el.dataset.prefBool) { this.updatePrefs({ [el.dataset.prefBool]: el.checked }); this.render(); }
+        if (el.dataset.wallCheck) {
+          const s = new Set(this.getPrefs().wallChecks);
+          if (el.checked) s.add(+el.dataset.wallCheck); else s.delete(+el.dataset.wallCheck);
+          this.updatePrefs({wallChecks:[...s]});
+          this.render();
+        }
+        else if (el.dataset.prefBool) { this.updatePrefs({ [el.dataset.prefBool]: el.checked }); this.render(); }
         else if (el.dataset.prefMetric) {
           const group = el.dataset.group;
           this.updatePrefs({ [group]: { ...this.getPrefs()[group], [el.dataset.prefMetric]: el.checked } });
@@ -1753,7 +1872,10 @@
           const max = Number(el.max || 100);
           const pct = Math.max(0, Math.min(100, ((v - min) / Math.max(1, max - min)) * 100));
           el.style.setProperty('--pct', `${pct.toFixed(1)}%`);
-          this.updatePrefs({ [el.dataset.prefRange]: v });
+          const key = el.dataset.prefRange;
+          const look = el.closest('[data-local-look]') && this.getSurfaceState().localLook;
+          if (look && key !== 'panelOpacity') this.updatePrefs({ localLook: { ...look, [key]: v } });
+          else this.updatePrefs({ [key]: v });
           const out = el.closest('.pm-srow, .pm-range-row')?.querySelector('output');
           if (out) out.textContent = (v === 0 && el.dataset.zeroLabel) ? el.dataset.zeroLabel : (v + (el.dataset.unit || ''));
           if (el.dataset.prefRange === 'fpsCap') {
@@ -1817,11 +1939,11 @@
         `- 生成时间：${nowD.toLocaleString('zh-CN')}`,
         `- 账号套餐：${q.plan ? String(q.plan).toUpperCase() : '本地快照'}${qParts.length ? ` · ${qParts.join(' · ')}` : ''}`,
         `- 高效巅峰时段：**${peakH}**`,
-        ...(sa && sa.totalCount > 0 ? [`- 当前会话子代理编队：**${sa.totalCount} 个**（主线程 ${fmtCost(sa.mainCostUsd || 0, prefs.currency)} + 子代理 ${fmtCost(sa.totalCostUsd || 0, prefs.currency)}）`] : []),
+        ...(sa && sa.totalCount > 0 ? [`- 当前会话子代理编队：**${sa.totalCount} 个**（主会话 ${fmtCost(sa.mainCostUsd || 0, prefs.currency)} + 子代理 ${fmtCost(sa.totalCostUsd || 0, prefs.currency)}）`] : []),
         '',
-        '## 吞吐与缓存节省概览',
+        '## 用量与缓存节省概览',
         '',
-        '| 周期 | 总吞吐 | 请求数 | 参考花费 | 前缀缓存已省 |',
+        '| 周期 | 总用量 | 请求数 | 估算费用 | 缓存约省 |',
         '| :--- | :---: | :---: | :---: | :---: |',
         `| 今日全局 | ${fmtTok(t.total || 0, prefs.unit)} | ${t.requests || 0} | ${fmtCost(t.costUsd || 0, prefs.currency)} | ${fmtCost(t.cacheSavedUsd || 0, prefs.currency)} |`,
         `| 当前会话 | ${fmtTok(s.totalTokens || 0, prefs.unit)} | ${s.requests || 0} | ${fmtCost(s.costUsd || 0, prefs.currency)} | ${fmtCost(s.cacheSavedUsd || 0, prefs.currency)} |`,
@@ -1832,7 +1954,7 @@
         ''
       ];
       if (projects.length) {
-        lines.push('| 项目 | 主会话 / 子代理 | 总吞吐 | 占比 | 参考花费 | 缓存已省 |', '| :--- | :---: | :---: | :---: | :---: | :---: |');
+        lines.push('| 项目 | 主会话 / 子代理 | 总用量 | 占比 | 估算费用 | 缓存已省 |', '| :--- | :---: | :---: | :---: | :---: | :---: |');
         for (const pr of projects) {
           lines.push(`| ${pr.name} | ${pr.sessions}${pr.subagents ? ` / ${pr.subagents}` : ''} | ${fmtTok(pr.tokens, prefs.unit)} | ${(pr.sharePercent || 0).toFixed(1)}% | ${fmtCost(pr.costUsd || 0, prefs.currency)} | ${fmtCost(pr.cacheSavedUsd || 0, prefs.currency)} |`);
         }
@@ -1841,7 +1963,7 @@
       }
       lines.push('', '## 主力模型性能速览', '');
       if (models.length) {
-        lines.push('| 模型 | 占比 | 均/峰速 (tok/s) | 缓存命中 | 参考花费 |', '| :--- | :---: | :---: | :---: | :---: |');
+        lines.push('| 模型 | 占比 | 均/峰速 (tok/s) | 缓存命中 | 估算费用 |', '| :--- | :---: | :---: | :---: | :---: |');
         for (const m of models) {
           lines.push(`| ${m.model} | ${(m.sharePercent || 0).toFixed(0)}% | ${m.avgSpeed ? `${m.avgSpeed}/${m.peakSpeed || m.avgSpeed}` : '—'} | ${(m.cacheRate || 0).toFixed(0)}% | ${fmtCost(m.costUsd || 0, prefs.currency)} |`);
         }
@@ -1925,6 +2047,7 @@
     }
 
     close() {
+      this.endSort?.();
       this.stopDockPreview();
       this.resetAllPending = this.resetPromptsPending = false;
       const prev = this._prevFocus;
@@ -1978,6 +2101,7 @@
     }
 
     render(animateSwitch = false) {
+      if (this.endSort) return;
       if (animateSwitch) this.resetAllPending = this.resetPromptsPending = false;
       const hadFocus = this.isOpen && Boolean(this.modal?.contains(this.shadow?.activeElement));
       const fk = hadFocus ? this._focusKey(this.shadow?.activeElement) : '';
@@ -2074,7 +2198,7 @@
       const amount = r => Math.max(0, Number(billable ? r.billableTokens : r.tokens) || 0);
       const peak = Math.max(...days.map(d => amount(dates.get(d))));
       const selected = days.find(d => dates.get(d).date === this.heatDate) ?? end;
-      const basis = billable ? '净计费' : '吞吐';
+      const basis = billable ? '不含缓存' : '总用量';
       let detail = '', month = '', lastCol = -2, active = 0;
       const cells = days.map(d => {
         const r = dates.get(d), value = amount(r);
@@ -2123,8 +2247,8 @@
         ? (useBillable ? (s.billableTokens ?? s.totalTokens ?? 0) : (s.totalTokens || 0))
         : (useBillable ? (t.billable ?? Math.max(0, (t.total || 0) - (t.cached || 0))) : (t.total || 0));
       const kpiTokLbl = isCurScope
-        ? (s.isSubagent ? `子代理${useBillable ? '净计费' : '吞吐'}` : `本会话${useBillable ? '净计费' : '吞吐'}`)
-        : (useBillable ? '今日净计费' : '今日全局吞吐');
+        ? (s.isSubagent ? `子代理用量` : `本会话用量`)
+        : '今日全局用量';
       const sessCachePct = Number(s.sessionCacheRate ?? s.cacheHitRate ?? 0);
       const cacheDetail = s.subagentCount > 0
         ? `主 ${Number(s.mainCacheRate ?? sessCachePct).toFixed(0)}% / 子 ${Number(s.subagentCacheRate ?? 0).toFixed(0)}%`
@@ -2133,12 +2257,12 @@
         ? `${s.requests || 0} 次请求 · 缓存 ${sessCachePct.toFixed(0)}%${cacheDetail ? ` (${cacheDetail})` : ''}`
         : `${t.requests || 0} 次请求 · ${tel.sessionCount || 0} 主会话${tel.subagentTotalCount ? ` / ${tel.subagentTotalCount} 子代理` : ''}`;
       const kpiCostVal = isCurScope ? (s.costUsd || 0) : (t.costUsd || 0);
-      const kpiCostLbl = isCurScope ? (s.isSubagent ? '子代理花费' : '本会话花费') : '今日参考花费';
+      const kpiCostLbl = isCurScope ? (s.isSubagent ? '子代理估算费用' : '本会话估算费用') : '今日估算费用';
       const kpiCostSub = isCurScope
         ? (s.subagentCount > 0
             ? `主 ${fmtCost(s.mainCostUsd || 0, prefs.currency)} + ${s.subagentCount} 子代理 ${fmtCost(s.subagentCostUsd || 0, prefs.currency)}`
-            : `前缀缓存已省 ${fmtCost(s.cacheSavedUsd || 0, prefs.currency)}`)
-        : `前缀缓存已省 ${fmtCost(t.cacheSavedUsd || 0, prefs.currency)}`;
+            : `缓存约省 ${fmtCost(s.cacheSavedUsd || 0, prefs.currency)}`)
+        : `缓存约省 ${fmtCost(t.cacheSavedUsd || 0, prefs.currency)}`;
       const hourlyTok = h => useBillable ? (h.billableTokens ?? h.tokens ?? 0) : (h.tokens || 0);
       const maxH = Math.max(1, ...hourly.map(h => hourlyTok(h)));
       const projects = (tel.projects || []).slice(0, 6);
@@ -2156,7 +2280,15 @@
       const r5 = w5 ? clamp(100 - w5.usedPercent) : null;
       const rw = ww ? clamp(100 - ww.usedPercent) : null;
       const fmtRemPrefix = window.__CodexPulseOptics?.fmtRemPrefix || (x => (x && !String(x).startsWith('即将') ? `剩 ${x}` : String(x || '')));
-      const fmtMs = ms => ms == null ? '—' : (ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`);
+      const actions = tel.tools?.byAction;
+      const failedActions = actions
+        ? actions.filter(t => t.errors > 0).sort((a, b) => b.errors - a.errors).slice(0, 5)
+        : tel.tools?.hotspots?.errors || [];
+      const slowActions = actions
+        ? actions.filter(t => t.avgMs > 0).sort((a, b) => b.avgMs - a.avgMs).slice(0, 5)
+        : tel.tools?.hotspots?.slow || [];
+      const actionName = t => esc(actions ? t.name : shortToolName(t.name));
+      const actionTip = t => esc(t.names?.join('、') || t.name);
       const fmtMD = ts => {
         if (!Number.isFinite(ts)) return '';
         const d = new Date(ts);
@@ -2168,7 +2300,7 @@
         <div class="pm-upgrade-banner" data-upgrade-alert="true">
           <div class="pm-ub-main">
             ${ic('alert', 13)}
-            <span><b>Codex v${esc(this.upgradeAlert.version)} 锚点降级</b>（${this.upgradeAlert.okCount}/${this.upgradeAlert.totalCount} 正常${this.upgradeAlert.missing ? ` · 缺失 ${esc(this.upgradeAlert.missing)}` : ''}）</span>
+            <span><b>Codex v${esc(this.upgradeAlert.version)} 部分界面未识别</b>（${this.upgradeAlert.okCount}/${this.upgradeAlert.totalCount} 正常${this.upgradeAlert.missing ? ` · 缺失 ${esc(this.upgradeAlert.missing)}` : ''}）</span>
           </div>
           <div class="pm-ub-acts">
             <button type="button" class="pm-mini-act" data-copy-diag>${ic('clipboard', 11)}<span>复制诊断</span></button>
@@ -2178,8 +2310,8 @@
 
       const lockedSubBannerHtml = (s.isSubagent && tel.lockedThreadId && tel.lockedThreadId === s.threadId) ? `
         <div class="pm-lock-banner" data-sub-lock-banner="true">
-          <span>${ic('lock', 12)}<b>已锁定子代理视角：</b>${esc(s.agentNickname || s.title)}${s.parentTitle ? `（属 ${esc(s.parentTitle)}）` : ''}</span>
-          <button type="button" class="pm-mini-act" data-lock-session="">${ic('unlock', 11)}<span>回到主会话</span></button>
+          <span>${ic('lock', 12)}<b>正在查看子代理统计 </b>${esc(s.agentNickname || s.title)}${s.parentTitle ? `（属 ${esc(s.parentTitle)}）` : ''}</span>
+          <button type="button" class="pm-mini-act" title="固定后，切换对话时统计面板仍显示所选会话。解锁后恢复跟随当前对话。" data-lock-session="">${ic('unlock', 11)}<span>回到主会话</span></button>
         </div>` : '';
 
       const rc = q.resetCredits;
@@ -2206,7 +2338,7 @@
           return `
         <section class="pm-card pm-sub-card" data-subagent-card="true" data-empty="true">
           <div class="pm-sub-head">
-            <span class="pm-sub-hl">${ic('network', 13)}<h3>子代理编队监控</h3></span>
+            <span class="pm-sub-hl">${ic('network', 13)}<h3>子代理任务</h3></span>
             <span class="pm-pill-tag">当前会话 0 代理</span>
           </div>
         </section>`;
@@ -2228,16 +2360,16 @@
           : (combTokRaw > 0 ? Math.round(((sa.mainTokens || 0) / combTokRaw) * 100) : 50);
         const subPct = Math.max(0, 100 - mainPct);
         const stLabel = it => it.status === 'running'
-          ? (it.activeToolName ? `执行 ${String(it.activeToolName).slice(0, 10)}` : '运行中')
+          ? (activeAction(it) || '运行中')
           : it.status === 'waiting' ? '待确认'
           : it.status === 'error' ? '异常'
-          : it.status === 'completed' ? '刚完工'
-          : '已完工';
+          : it.status === 'completed' ? '刚完成'
+          : '已结束';
         const fmtDur = ms => !Number.isFinite(ms) || ms <= 0 ? '—' : (ms >= 60000 ? `${Math.floor(ms / 60000)}m${Math.round((ms % 60000) / 1000)}s` : `${(ms / 1000).toFixed(1)}s`);
         return `
         <section class="pm-card pm-sub-card" data-subagent-card="true" data-open="${Boolean(this.subagentsCardOpen)}">
           <div class="pm-sub-head">
-            <span class="pm-sub-hl">${ic('network', 13)}<h3>子代理编队监控</h3><span class="pm-pill-tag">${liveCnt > 0 ? `${liveCnt} 运行中 / 共 ${total}` : `共 ${total} 代理`}</span></span>
+            <span class="pm-sub-hl">${ic('network', 13)}<h3>子代理任务</h3><span class="pm-pill-tag">${liveCnt > 0 ? `${liveCnt} 运行中 / 共 ${total}` : `共 ${total} 代理`}</span></span>
             <button type="button" class="pm-mini-act" data-toggle-sub-card aria-expanded="${Boolean(this.subagentsCardOpen)}"><span>${this.subagentsCardOpen ? '收起' : '展开'}</span>${ic('chevronDown', 11)}</button>
           </div>
           <div class="pm-sub-ribbon">
@@ -2285,7 +2417,7 @@
                         <span class="pm-sub-tag" data-st="${esc(it.status || 'idle')}">${esc(stLabel(it))}</span>
                       </div>
                       <div class="pm-sub-bot">
-                        <span class="pm-sub-metrics">${esc(it.model || 'Codex')} · ${it.toolCalls || 0} 工具${it.errorCalls ? ` · 错${it.errorCalls}` : ''} · ${fmtTok(tokShown, prefs.unit)}</span>
+                        <span class="pm-sub-metrics">${esc(it.model || 'Codex')} · ${it.toolCalls || 0} 次调用${it.errorCalls ? ` · 失败 ${it.errorCalls} 次` : ''} · ${fmtTok(tokShown, prefs.unit)}</span>
                         <span class="pm-sub-ctx">
                           <span class="pm-sub-ctxbar" title="上下文 ${Math.round(it.contextPercent || 0)}%"><i style="width:${clamp(it.contextPercent || 0, 4, 100)}%"></i></span>
                           <span class="pm-sub-costval">${fmtCost(it.costUsd || 0, prefs.currency)}</span>
@@ -2295,17 +2427,17 @@
                     ${isExp ? `
                       <div class="pm-sub-detail">
                         <div class="pm-sub-dkv">
-                          <div><span>吞吐 / 净计费</span><b>${fmtTok(it.tokens || 0, prefs.unit)} / ${fmtTok(it.billableTokens || 0, prefs.unit)}</b></div>
+                          <div><span>总用量 / 扣除缓存后</span><b>${fmtTok(it.tokens || 0, prefs.unit)} / ${fmtTok(it.billableTokens || 0, prefs.unit)}</b></div>
                           <div><span>缓存 / 已省</span><b>${Math.round(it.cacheHitRate || 0)}% · ${fmtCost(it.cacheSavedUsd || 0, prefs.currency)}</b></div>
                           <div><span>上下文 / 用时</span><b>${Math.round(it.contextPercent || 0)}% · ${fmtDur(it.durationMs)}</b></div>
                         </div>
                         ${(it.recentTools || []).length ? `
                           <div class="pm-sub-dtools">
-                            ${it.recentTools.map(rt => `<div class="pm-sub-dtool"><span><i data-ok="${rt.ok !== false}"></i>${esc(rt.name)}</span><small>${rt.durationMs != null ? fmtMs(rt.durationMs) : '—'}</small></div>`).join('')}
+                            ${it.recentTools.map(rt => `<div class="pm-sub-dtool" title="${esc(rt.name)}"><span><i data-ok="${rt.ok !== false}"></i>${esc(rt.label || shortToolName(rt.name))}</span><small>${toolDuration(rt.durationMs)}</small></div>`).join('')}
                           </div>` : ''}
                         <div class="pm-sub-dacts">
                           <code>${esc(it.agentPath || it.threadId?.slice(0, 12) || '')}</code>
-                          ${it.threadId ? `<button type="button" class="pm-mini-act" data-lock-session="${isLocked ? '' : esc(it.threadId)}">${ic(isLocked ? 'unlock' : 'lock', 11)}<span>${isLocked ? '取消锁定' : '锁定该子代理遥测'}</span></button>` : ''}
+                          ${it.threadId ? `<button type="button" class="pm-mini-act" title="固定后，切换对话时统计面板仍显示所选会话。解锁后恢复跟随当前对话。" data-lock-session="${isLocked ? '' : esc(it.threadId)}">${ic(isLocked ? 'unlock' : 'lock', 11)}<span>${isLocked ? '取消锁定' : '固定此子代理的统计数据'}</span></button>` : ''}
                         </div>
                       </div>` : ''}
                   </div>`;
@@ -2332,16 +2464,16 @@
         ${upgradeBannerHtml}
         ${lockedSubBannerHtml}
         <div class="pm-basis-bar">
-          <span class="pm-basis-lbl">${isCurScope ? '当前会话口径' : '全局今日口径'} · ${useBillable ? '净计费（剔除缓存）' : '含缓存全量吞吐'}</span>
+          <span class="pm-basis-lbl">${isCurScope ? '当前会话' : '今日全部会话'} · ${useBillable ? '不含缓存用量' : '含缓存用量'}</span>
           <div class="pm-mini-seg pm-basis-seg" role="group" aria-label="Token 统计口径">
-            <button type="button" data-basis-pick="total" aria-pressed="${!useBillable}">总计</button>
-            <button type="button" data-basis-pick="billable" aria-pressed="${useBillable}">净计费</button>
+            <button type="button" data-basis-pick="total" aria-pressed="${!useBillable}">含缓存</button>
+            <button type="button" data-basis-pick="billable" aria-pressed="${useBillable}">不含缓存</button>
           </div>
         </div>
         <div class="pm-kpi-grid pm-kpi-2">
-          <div class="pm-kpi"><span>${esc(kpiTokLbl)}</span><strong>${fmtTok(kpiTokVal, prefs.unit)}</strong><small>${esc(kpiTokSub)}</small></div>
-          <div class="pm-kpi"><span>${esc(kpiCostLbl)}</span><strong>${fmtCost(kpiCostVal, prefs.currency)}</strong><small>${esc(kpiCostSub)}</small></div>
-          <div class="pm-kpi"><span>生成速率</span><strong>${s.speed > 0 ? s.speed.toFixed(1) : '—'} <small>t/s</small></strong><small>TTFT ${fmtMs(s.firstTokenMs)} · 上下文 ${(s.contextPercent || 0).toFixed(0)}%</small></div>
+          <div class="pm-kpi"><span title="用量按 Token 统计，K 表示千，M 表示百万">${esc(kpiTokLbl)}</span><strong>${fmtTok(kpiTokVal, prefs.unit)}</strong><small>${esc(kpiTokSub)}</small></div>
+          <div class="pm-kpi"><span title="按模型参考价格估算，实际费用请以账单为准">${esc(kpiCostLbl)}</span><strong>${fmtCost(kpiCostVal, prefs.currency)}</strong><small>${esc(kpiCostSub)}</small></div>
+          <div class="pm-kpi"><span title="Token 是模型处理文字的单位，一个 Token 不一定等于一个字">生成速度</span><strong>${s.speed > 0 ? s.speed.toFixed(1) : '—'} <small>Token/秒</small></strong><small>首字等待 ${toolDuration(s.firstTokenMs)} · 上下文 ${(s.contextPercent || 0).toFixed(0)}%</small></div>
           <div class="pm-kpi${prefs.quotaWarnPct > 0 && rw != null && rw <= prefs.quotaWarnPct ? ' pm-kpi-warn' : ''}">
             <span>${esc(priMeta ? `${priMeta.label}余量` : '配额余量')}</span>
             <strong>${rw != null ? rw.toFixed(0) + '%' : (r5 != null ? r5.toFixed(0) + '%' : '—')}</strong>
@@ -2375,13 +2507,13 @@
                 : (w.resetsAt && fmtReset(w.resetsAt) ? fmtReset(w.resetsAt) : '');
               const rateLine = p?.status === 'sampling'
                 ? (w.usedPercent > 0
-                  ? `本周期已用 <b>${Math.round(w.usedPercent)}%</b> · 上限 <b>${p.safeRate}${p.unitLabel}</b>`
-                  : `安全上限 <b>${p.safeRate}${p.unitLabel}</b>`)
+                  ? `本周期已用 <b>${Math.round(w.usedPercent)}%</b> · 建议 <b>${p.safeRate}${p.unitLabel}</b>`
+                  : `建议用量 <b>${p.safeRate}${p.unitLabel}</b>`)
                 : (p && p.burnRate > 0
-                  ? `当前 <b>${p.burnRate}${p.unitLabel}</b> · 上限 <b>${p.safeRate}${p.unitLabel}</b>`
+                  ? `当前 <b>${p.burnRate}${p.unitLabel}</b> · 建议 <b>${p.safeRate}${p.unitLabel}</b>`
                   : (!meta.isShort && Number.isFinite(w.pacePercent)
-                    ? `匀速 ${w.pacePercent.toFixed(0)}% · ${w.paceDelta >= 0 ? `结余 +${w.paceDelta.toFixed(1)}%` : `超前 ${Math.abs(w.paceDelta).toFixed(1)}%`}`
-                    : (p ? `安全上限 <b>${p.safeRate}${p.unitLabel}</b>` : '')));
+                    ? `按时间应剩 ${w.pacePercent.toFixed(0)}% · ${w.paceDelta >= 0 ? `结余 +${w.paceDelta.toFixed(1)}%` : `多用 ${Math.abs(w.paceDelta).toFixed(1)}%`}`
+                    : (p ? `建议用量 <b>${p.safeRate}${p.unitLabel}</b>` : '')));
               const insight = (!meta.isShort && w.depleteLabel)
                 ? `${w.depleteLabel}${p?.advice ? ` · ${p.advice}` : ''}`
                 : (p?.headline ? `${p.headline}${p.status === 'depleting' || p.status === 'tight' ? ` · ${p.advice}` : ''}` : '');
@@ -2407,12 +2539,12 @@
             }).join('')}</div>` : '<p class="pm-empty">当前暂无有效限额窗口（待同步），点击「刷新」拉取官方实时限额池。</p>'}
             ${extraPoolsHtml}
             <div class="pm-qwarn-row">
-              <span>周期配额低水位预警</span>
+              <span>剩余额度低于此值时提醒</span>
               <div class="pm-mini-seg">
                 ${[[0, '关'], [20, '≤20%'], [15, '≤15%'], [10, '≤10%']].map(([v, lbl]) => `<button type="button" data-qwarn-pick="${v}" aria-pressed="${(prefs.quotaWarnPct ?? 20) === v}">${lbl}</button>`).join('')}
               </div>
             </div>
-            <label class="pm-srow"><span>仅完工/手动时刷新官方配额（被动模式）</span><input type="checkbox" role="switch" data-pref-bool="passiveQuotaOnly" ${prefs.passiveQuotaOnly ? 'checked' : ''}></label>
+            <label class="pm-srow"><span>仅在任务完成或手动刷新时更新额度</span><input type="checkbox" role="switch" data-pref-bool="passiveQuotaOnly" ${prefs.passiveQuotaOnly ? 'checked' : ''}></label>
           </div>
         </section>`;
         })()}
@@ -2438,7 +2570,7 @@
             <button type="button" class="pm-health-toggle" data-toggle-health-card aria-expanded="${Boolean(this.healthCardOpen)}">
               <i class="pm-health-dot" data-level="${esc(hLevel)}"></i>
               <div class="pm-health-sum">
-                <b>算力体检与异常热点</b>
+                <b>上下文与工具调用</b>
                 <small>${esc(summaryTxt)}</small>
               </div>
             </button>
@@ -2454,27 +2586,27 @@
             </div>
             <div class="pm-hotspot-grid">
               <div class="pm-hotspot-col">
-                <span class="pm-sub-lbl">高频报错工具</span>
-                ${(tel.tools?.hotspots?.errors || []).length
-                  ? (tel.tools.hotspots.errors).map(e => `<div class="pm-hrow is-err"><b>${esc(e.name)}</b><span>${e.errors}/${e.count} (${e.errorRate}%)</span></div>`).join('')
+                <span class="pm-sub-lbl">近期失败操作</span>
+                ${failedActions.length
+                  ? failedActions.map(e => `<div class="pm-hrow is-err" title="${actionTip(e)} · 共 ${Number(e.count)} 次"><b>${actionName(e)}</b><span>失败 ${Number(e.errors)} 次 · ${Math.round(e.errors * 1000 / e.count) / 10}%</span></div>`).join('')
                   : '<div class="pm-hrow is-ok">近期工具调用无异常</div>'}
               </div>
               <div class="pm-hotspot-col">
-                <span class="pm-sub-lbl">耗时较长工具</span>
-                ${(tel.tools?.hotspots?.slow || []).length
-                  ? (tel.tools.hotspots.slow).map(st => `<div class="pm-hrow"><b>${esc(st.name)}</b><span>均 ${fmtMs(st.avgMs)} · ${st.count}次</span></div>`).join('')
+                <span class="pm-sub-lbl">平均耗时最长的操作</span>
+                ${slowActions.length
+                  ? slowActions.map(st => `<div class="pm-hrow" title="${actionTip(st)} · 共 ${Number(st.count)} 次"><b>${actionName(st)}</b><span>${toolDuration(st.avgMs)}</span></div>`).join('')
                   : '<div class="pm-hrow is-ok">暂无耗时样本</div>'}
               </div>
             </div>
             <div class="pm-ta-wrap" data-turn-audit-wrap data-open="${Boolean(this.turnAuditExpanded)}">
               <button type="button" class="pm-cycles-head pm-ta-head" data-toggle-turn-audit aria-expanded="${Boolean(this.turnAuditExpanded)}">
-                <span class="pm-cycles-hl">${ic('layers', 12)}<b>本会话逐轮耗费与缓存剖析</b><em>${turns10.length ? `近 ${turns10.length} 轮${dropCount ? ` · ${dropCount} 次缓存失配` : ''}` : '暂无完工轮次'}</em></span>
+                <span class="pm-cycles-hl">${ic('layers', 12)}<b>每轮用量与缓存命中率</b><em>${turns10.length ? `近 ${turns10.length} 轮${dropCount ? ` · ${dropCount} 次缓存命中率下降` : ''}` : '暂无已完成的回复'}</em></span>
                 <span class="pm-cycles-hr"><span>${this.turnAuditExpanded ? '收起' : '展开'}</span>${ic('chevronDown', 12)}</span>
               </button>
               ${this.turnAuditExpanded ? (turns10.length ? `
                 <div class="pm-ta-legend">
                   <span><i class="is-cache"></i>缓存复用</span>
-                  <span><i class="is-in"></i>净计费输入</span>
+                  <span><i class="is-in"></i>未缓存输入</span>
                   <span><i class="is-out"></i>输出</span>
                 </div>
                 <div class="pm-ta-list">
@@ -2496,7 +2628,7 @@
                     return `
                     <div class="pm-ta-row${isDrop ? ' is-drop' : ''}">
                       <div class="pm-ta-top">
-                        <span class="pm-ta-idx">#${baseIdx + idx + 1}${tr.steps > 1 ? ` · ${tr.steps}步` : ''}${durStr ? ` · ${durStr}` : ''}${isDrop ? ' <em class="pm-ta-drop">缓存失配</em>' : ''}</span>
+                        <span class="pm-ta-idx">#${baseIdx + idx + 1}${tr.steps > 1 ? ` · ${tr.steps}步` : ''}${durStr ? ` · ${durStr}` : ''}${isDrop ? ' <em class="pm-ta-drop">缓存命中率下降</em>' : ''}</span>
                         <span class="pm-ta-meta">命中 <b>${Math.round(Number(tr.cacheRate || 0))}%</b> · ${fmtTok(useBillable ? billable : total, prefs.unit)} · <b>${fmtCost(tr.costUsd || 0, prefs.currency)}</b></span>
                       </div>
                       <div class="pm-ta-track">
@@ -2521,7 +2653,7 @@
         ${cycles.length ? `
         <section class="pm-card pm-cycles-card" data-cycles-card="true" data-open="${Boolean(this.cyclesExpanded)}">
           <button type="button" class="pm-cycles-head" data-toggle-cycles aria-expanded="${Boolean(this.cyclesExpanded)}">
-            <span class="pm-cycles-hl">${ic('clock', 12)}<b>历次周周期对比</b><em>近 ${cycles.length} 周 · 按推算花费</em></span>
+            <span class="pm-cycles-hl">${ic('clock', 12)}<b>每周用量对比</b><em>近 ${cycles.length} 周 · 按推算花费</em></span>
             <span class="pm-cycles-hr"><span>${this.cyclesExpanded ? '收起' : '展开'}</span>${ic('chevronDown', 12)}</span>
           </button>
           ${this.cyclesExpanded ? `
@@ -2544,13 +2676,13 @@
                 }).join('')}
               </div>
             </div>
-            ${curCycle ? `<div class="pm-bar-readout">${esc(curCycle.label)}（${esc(curCycle.rangeLabel)}）· 推算花费 <b>${fmtCost(curCycle.costUsd, prefs.currency)}</b> · ${useBillable ? '净计费' : '总计'} <b>${fmtTok(useBillable ? (curCycle.billableTokens || 0) : (curCycle.tokens || 0), prefs.unit)}</b> · ${curCycle.requests} 次请求</div>` : ''}
+            ${curCycle ? `<div class="pm-bar-readout">${esc(curCycle.label)}（${esc(curCycle.rangeLabel)}）· 推算花费 <b>${fmtCost(curCycle.costUsd, prefs.currency)}</b> · ${useBillable ? '不含缓存' : '总用量'} <b>${fmtTok(useBillable ? (curCycle.billableTokens || 0) : (curCycle.tokens || 0), prefs.unit)}</b> · ${curCycle.requests} 次请求</div>` : ''}
           ` : ''}
         </section>` : ''}
 
         <section class="pm-card">
           <div class="pm-card-head">
-            <h3>24 小时高效时段</h3>
+            <h3>各时段用量</h3>
             <span class="pm-pill-tag">${peakHour >= 0 ? `巅峰 ${String(peakHour).padStart(2, '0')}:00` : '等待样本'}</span>
           </div>
           <div class="pm-hour-bars">
@@ -2564,12 +2696,12 @@
               </button>`;
             }).join('')}
           </div>
-          <div class="pm-bar-readout">${String(curH.hour).padStart(2, '0')}:00–${String((curH.hour + 1) % 24).padStart(2, '0')}:00 · ${useBillable ? '净计费' : '吞吐'} <b>${fmtTok(hourlyTok(curH), prefs.unit)}</b> · ${curH.requests} 次请求 · ${fmtCost(curH.costUsd, prefs.currency)}</div>
+          <div class="pm-bar-readout">${String(curH.hour).padStart(2, '0')}:00–${String((curH.hour + 1) % 24).padStart(2, '0')}:00 · ${useBillable ? '不含缓存' : '总用量'} <b>${fmtTok(hourlyTok(curH), prefs.unit)}</b> · ${curH.requests} 次请求 · ${fmtCost(curH.costUsd, prefs.currency)}</div>
         </section>
 
         <section class="pm-card">
           <div class="pm-card-head">
-            <h3>项目算力分布</h3>
+            <h3>各项目用量</h3>
             <div class="pm-head-acts">
               <span class="pm-pill-tag">${projects.length} 个项目</span>
               <button type="button" class="pm-ghost-btn" data-export-report>${ic('download', 12)}<span>导出简报 (.md)</span></button>
@@ -2586,16 +2718,16 @@
         </section>
 
         <section class="pm-card">
-          <div class="pm-card-head"><h3>主力模型速度与成本</h3><div class="pm-mini-seg"><button type="button" data-munit="m" aria-pressed="${prefs.unit === 'm'}">K/M</button><button type="button" data-munit="wan" aria-pressed="${prefs.unit === 'wan'}">万/亿</button></div></div>
+          <div class="pm-card-head"><h3>主力模型速度与成本</h3><div class="pm-mini-seg"><button type="button" data-munit="m" aria-pressed="${prefs.unit === 'm'}" title="K 表示千，M 表示百万">千/百万</button><button type="button" data-munit="wan" aria-pressed="${prefs.unit === 'wan'}">万/亿</button></div></div>
           <div class="pm-table-wrap">
             <table class="pm-table">
-              <thead><tr><th>模型</th><th>占比</th><th>P50 首字</th><th>均/峰速</th><th>缓存</th><th>费用</th></tr></thead>
+              <thead><tr><th>模型</th><th title="按含缓存的总用量计算">用量占比</th><th title="从请求到开始输出的等待时间，优先显示中位数">首字等待</th><th title="平均速度 / 峰值速度，单位为 Token/秒">均速/峰值</th><th>命中率</th><th>估算费用</th></tr></thead>
               <tbody>
                 ${models.length ? models.map(m => `
                   <tr>
                     <td><b>${esc(m.model)}</b></td>
                     <td>${(m.sharePercent || 0).toFixed(0)}%</td>
-                    <td>${fmtMs(m.p50TtftMs ?? m.avgTtftMs)}</td>
+                    <td title="${m.p50TtftMs != null ? '中位数' : '平均值'}">${toolDuration(m.p50TtftMs ?? m.avgTtftMs)}</td>
                     <td>${m.avgSpeed ? `${m.avgSpeed}/${m.peakSpeed || m.avgSpeed}` : '—'}</td>
                     <td>${(m.cacheRate || 0).toFixed(0)}%</td>
                     <td>${fmtCost(m.costUsd, prefs.currency)}</td>
@@ -2671,9 +2803,9 @@
             </div>
             <div class="pm-comm-kpis">
               <div class="pm-tibo-kpi">
-                <span>未来 6h 概率</span>
+                <span>未来 6 小时概率</span>
                 <b>${tb.prob6h != null ? `${tb.prob6h.toFixed(1)}%` : '—'}</b>
-                <small>短窗即时信号</small>
+                <small>近期预测</small>
               </div>
               <div class="pm-tibo-kpi">
                 <span>距上次全员重置</span>
@@ -2686,7 +2818,7 @@
                 <small>${tb.totalResets != null ? `历史累计 ${tb.totalResets} 次` : '社区归档'}</small>
               </div>
               <div class="pm-tibo-kpi">
-                <span>Banked 重置卡</span>
+                <span>已储备重置卡</span>
                 <b>${tb.bankedCount != null ? `${tb.bankedCount} 次` : '—'}</b>
                 <small>${tb.bankedLastAt ? `上次发放 ${fmtDayOnly(tb.bankedLastAt)}` : '备用补偿统计'}</small>
               </div>
@@ -2713,15 +2845,15 @@
 
           <section class="pm-card">
             <div class="pm-card-head">
-              <h3>模型校准与参考口径</h3>
+              <h3>预测准确度与数据来源</h3>
               ${acc?.version ? `<span class="pm-pill-tag">${esc(acc.version)}</span>` : ''}
             </div>
             <div class="pm-comm-cal">
-              <div><span>24h 实测命中率</span><b>${acc?.observed24hPct != null ? `${acc.observed24hPct.toFixed(1)}%` : '—'}</b></div>
-              <div><span>24h 预测均值</span><b>${acc?.forecast24hPct != null ? `${acc.forecast24hPct.toFixed(1)}%` : '—'}</b></div>
+              <div><span>24 小时实测命中率</span><b>${acc?.observed24hPct != null ? `${acc.observed24hPct.toFixed(1)}%` : '—'}</b></div>
+              <div><span>24 小时预测均值</span><b>${acc?.forecast24hPct != null ? `${acc.forecast24hPct.toFixed(1)}%` : '—'}</b></div>
               <div><span>历史区间命中</span><b>${bandTxt}</b></div>
             </div>
-            <small class="pm-tibo-sum">说明：数据由本机后台守护定时拉取并缓存，渲染层零外网请求；结果仅作社区统计参考，不代表官方固定排期。</small>
+            <small class="pm-tibo-sum">本机后台定期更新社区数据。预测仅供参考，实际重置时间以官方为准。</small>
           </section>
         `;
       })();
@@ -2748,7 +2880,8 @@
     renderTasks() {
       const prefs = this.getPrefs();
       const prompts = this.getPrompts();
-      const tools = (this.telemetry?.tools?.byName || []).slice(0, 12);
+      const stats = this.telemetry?.tools || {};
+      const tools = stats.byAction || stats.byName || [];
       const turns = this.getTurnCount();
       const sub = this.subNav.tasks === 'ledger' ? 'ledger' : 'actions';
 
@@ -2758,7 +2891,7 @@
             <h3>高频会话操作</h3>
             <span class="pm-pill-tag">当前 ${turns} 轮</span>
           </div>
-          <p class="pm-hint">跨会话纯内存秒搜、一键提炼交接摘要或导出带书签 Markdown。</p>
+          <p class="pm-hint">搜索本地历史，复制交接摘要，或导出含书签的 Markdown 文件。</p>
           <div class="pm-act-strip">
             <button type="button" class="pm-primary-btn" data-open-history>${ic('search', 12)}<span>搜历史 (Alt+F)</span></button>
             <button type="button" class="pm-ghost-btn" data-handover-mode="copy">${ic('clipboard', 12)}<span>复制摘要</span></button>
@@ -2847,18 +2980,20 @@
             <span class="pm-pill-tag">Alt+Enter 入队</span>
           </div>
           <div class="pm-settings-grid">
-            <label class="pm-srow"><span>完工后自动连发（2s 倒计时可中止）</span><input type="checkbox" role="switch" data-pref-bool="queueAutoSend" ${prefs.queueAutoSend ? 'checked' : ''}></label>
+            <label class="pm-srow"><span>任务完成后自动发送下一条（倒计时 2 秒）</span><input type="checkbox" role="switch" data-pref-bool="queueAutoSend" ${prefs.queueAutoSend ? 'checked' : ''}></label>
             <span class="pm-sub-note">默认采用安全手动点击发送；开启自动连发后，在输入框打字可随时中止倒计时。</span>
           </div>
         </section>
       `;
 
-      const totalToolCalls = Math.max(1, Number(this.telemetry?.tools?.totalCalls || 0));
-      const recentTools = (this.telemetry?.tools?.recent || []).slice(0, 5);
+      const totalToolCalls = Number(stats.totalCalls || 0);
+      const recentTools = (stats.recent || []).slice(0, 5);
+      const rows = tools.map(tc => toolStatRow(tc, totalToolCalls, !!stats.byAction));
+      const expanded = this.body?.querySelector('.pm-tool-more')?.open;
       const ledgerHtml = `
         <section class="pm-card pm-card-grow">
           <div class="pm-card-head">
-            <h3>本地会话锁定</h3>
+            <h3>固定统计会话</h3>
             <input type="search" id="pm-sess-q" class="pm-search" placeholder="筛选项目或标题…" value="${esc(this.sessionQuery)}">
           </div>
           <div class="pm-sessions" id="pm-sessions-list"></div>
@@ -2867,31 +3002,24 @@
         <section class="pm-card">
           <div class="pm-card-head">
             <h3>工具调用统计</h3>
-            <span class="pm-pill-tag">共 ${this.telemetry?.tools?.totalCalls || 0} 次${this.telemetry?.tools?.errorCalls ? ` · 异常 ${this.telemetry.tools.errorCalls}` : ''}</span>
+            <span class="pm-pill-tag" title="按操作分类，每份会话日志最多统计最近 120 次已结束的调用">近期 ${totalToolCalls} 次${stats.errorCalls ? ` · 失败 ${Number(stats.errorCalls)} 次` : ''}</span>
           </div>
           ${tools.length ? `
             <div class="pm-tool-list">
-              ${tools.slice(0, 6).map(tc => {
-                const pct = Math.max(4, Math.min(100, Math.round((Number(tc.count || 0) / totalToolCalls) * 100)));
-                return `
-                  <div class="pm-tool-row">
-                    <div class="pm-tool-top">
-                      <b>${esc(tc.name)}</b>
-                      <span>${tc.count} 次 (${pct}%)${tc.avgMs != null ? ` · ${tc.avgMs}ms` : ''}${tc.errors ? ` · <em class="pm-tool-err" style="font-style:normal">异常 ${tc.errors}</em>` : ''}</span>
-                    </div>
-                    <div class="pm-tool-bar"><i style="width:${pct}%"></i></div>
-                  </div>
-                `;
-              }).join('')}
+              ${rows.slice(0, 5).join('')}
+              ${rows.length > 5 ? `<details class="pm-tool-more" ${expanded ? 'open' : ''}>
+                <summary>其他 ${rows.length - 5} 类操作</summary>
+                <div class="pm-tool-list">${rows.slice(5).join('')}</div>
+              </details>` : ''}
             </div>
-          ` : '<p class="pm-empty">尚无工具调用记录。</p>'}
+          ` : totalToolCalls ? '<p class="pm-empty">正在加载操作分类…</p>' : '<p class="pm-empty">尚无工具调用记录。</p>'}
           ${recentTools.length ? `
             <div class="pm-tool-recent">
-              <div class="pm-tool-rhead">最近调用流水</div>
+              <div class="pm-tool-rhead"><span>最近操作 · 最新在前</span><span>单次耗时</span></div>
               ${recentTools.map(rt => {
                 const isErr = Boolean(rt.isError || rt.status === 'error' || rt.ok === false);
-                const dur = Number.isFinite(Number(rt.durationMs)) ? `${Math.round(Number(rt.durationMs))}ms` : '—';
-                return `<div class="pm-tool-ritem"><i class="pm-tool-rdot" data-err="${isErr}"></i><span class="pm-tool-rname">${esc(rt.name || rt.tool || 'tool')}</span><span class="pm-tool-rdur">${dur}</span></div>`;
+                const label = rt.label || shortToolName(rt.name || rt.tool);
+                return `<div class="pm-tool-ritem" title="${esc(label)} · ${esc(rt.name || rt.tool)} · ${isErr ? '失败' : '成功'}"><i class="pm-tool-rdot" data-err="${isErr}"></i><span class="pm-tool-rname">${esc(label)}</span>${isErr ? '<span class="pm-tool-err">失败</span>' : ''}<span class="pm-tool-rdur">${toolDuration(rt.durationMs)}</span></div>`;
               }).join('')}
             </div>
           ` : ''}
@@ -2917,7 +3045,7 @@
           (c.nickname || '').toLowerCase().includes(q) || (c.shortPath || '').toLowerCase().includes(q) || (c.model || '').toLowerCase().includes(q)
         );
       }).slice(0, 24);
-      const scopeFoot = rawList.length ? `<div class="pm-sub-note">展示 ${list.length} / 快照最近 ${rawList.length} 条（发现上限 2048 份 · 搜更早历史请用 Alt+F）</div>` : '';
+      const scopeFoot = rawList.length ? `<div class="pm-sub-note">显示 ${list.length} / 最近 ${rawList.length} 条（更早的会话请用 Alt+F 搜索）</div>` : '';
       box.innerHTML = (list.length ? list.map(s => {
         const isLocked = Boolean(s.threadId && locked && locked === s.threadId);
         const kids = Array.isArray(s.subagents) ? s.subagents : [];
@@ -2928,11 +3056,11 @@
             <div class="pm-sess-row" data-locked="${isLocked}">
               <div class="pm-sess-meta">
                 <strong>${esc(s.title)}</strong>
-                <small>${s.folderName ? `${ic('folder', 11)} ${esc(s.folderName)} · ` : ''}${esc(s.model)} · ${fmtTok(s.totalTokens, prefs.unit)} · ${fmtCost(s.costUsd, prefs.currency)}</small>
+                <small>${s.folderName ? `${ic('folder', 11)} ${esc(s.folderName)} · ` : ''}${esc(s.model)} · ${fmtTok(s.totalTokens, prefs.unit)} Token · 约 ${fmtCost(s.costUsd, prefs.currency)}</small>
               </div>
               <div class="pm-sess-acts">
                 ${(subCount > 0 && s.threadId) ? `<button type="button" class="pm-sess-tree-btn" data-toggle-sess-tree="${esc(s.threadId)}" aria-expanded="${isTreeOpen}" title="展开/收起所属子代理">${ic('network', 11)}<span>+${subCount}</span></button>` : ''}
-                ${s.threadId ? `<button type="button" class="pm-ghost-btn" data-lock-session="${isLocked ? '' : esc(s.threadId)}">${isLocked ? `${ic('unlock', 11)}<span>解锁</span>` : `${ic('lock', 11)}<span>锁定</span>`}</button>` : ''}
+                ${s.threadId ? `<button type="button" class="pm-ghost-btn" title="固定后，切换对话时统计面板仍显示所选会话。解锁后恢复跟随当前对话。" data-lock-session="${isLocked ? '' : esc(s.threadId)}">${isLocked ? `${ic('unlock', 11)}<span>解锁</span>` : `${ic('lock', 11)}<span>锁定</span>`}</button>` : ''}
               </div>
             </div>
             ${(subCount > 0 && isTreeOpen) ? `
@@ -2944,9 +3072,9 @@
                       <i class="prd-sub-dot" data-st="${esc(k.status || 'idle')}"></i>
                       <div class="pm-sess-kmeta">
                         <b>${esc(k.nickname)}${k.shortPath && k.shortPath !== k.nickname ? ` · ${esc(k.shortPath)}` : ''}</b>
-                        <small>${esc(k.model || 'Codex')} · ${k.toolCalls || 0} 工具 · ${fmtTok(k.tokens || 0, prefs.unit)} · ${fmtCost(k.costUsd || 0, prefs.currency)}</small>
+                        <small>${esc(k.model || 'Codex')} · ${k.toolCalls || 0} 次调用 · ${fmtTok(k.tokens || 0, prefs.unit)} · ${fmtCost(k.costUsd || 0, prefs.currency)}</small>
                       </div>
-                      ${k.threadId ? `<button type="button" class="pm-mini-act" data-lock-session="${kLocked ? '' : esc(k.threadId)}">${ic(kLocked ? 'unlock' : 'lock', 10)}<span>${kLocked ? '解锁' : '锁定'}</span></button>` : ''}
+                      ${k.threadId ? `<button type="button" class="pm-mini-act" title="固定后，切换对话时统计面板仍显示所选会话。解锁后恢复跟随当前对话。" data-lock-session="${kLocked ? '' : esc(k.threadId)}">${ic(kLocked ? 'unlock' : 'lock', 10)}<span>${kLocked ? '解锁' : '锁定'}</span></button>` : ''}
                     </div>`;
                 }).join('')}
               </div>` : ''}
@@ -3341,6 +3469,12 @@
       const monoRims = Object.entries(RIM_TONES || {}).filter(([id, r]) => id !== 'off' && id !== 'auto' && !r.prism);
       const prismRims = Object.entries(RIM_TONES || {}).filter(([, r]) => Boolean(r.prism));
       const slots = this.getWallpaperSlots?.() || [];
+      const used = new Set([...slots, ...(surfState.wallMirrors || []).filter(s => !s.backupOnly)].map(s => s.slot));
+      const order = prefs.wallOrder;
+      const cells = order.filter(id => used.has(id)).concat(order.filter(id => !used.has(id))).slice(0, Math.max(6, used.size + 1));
+      const num = id => slotNo(cells.indexOf(id) + 1 || id);
+      const count = slots.filter(s => prefs.wallChecks.includes(s.slot)).length;
+      const look = surfState.localLook;
       const activeWallTab = this.wallTab || this.resolveWallTab(prefs.wallpaper);
       const isSceneActive = Boolean(AMBIENT_SCENES?.[prefs.wallpaper]);
       const isStaticActive = Boolean(prefs.wallpaper !== 'off' && PRESET_GRADIENTS?.[prefs.wallpaper]);
@@ -3351,19 +3485,19 @@
           : (isStaticActive
             ? `静态 · ${PRESET_GRADIENTS[prefs.wallpaper].name}`
             : (surfState.localName
-              ? `本地 · 0${Number(surfState.wallSlot || prefs.wallSlot || 1)} 槽`
-              : `0${Number(prefs.wallSlot || 1)} 槽未载入`)));
+              ? `本地 · ${num(surfState.wallSlot || prefs.wallSlot || 1)} 槽`
+              : `${num(prefs.wallSlot || 1)} 槽未载入`)));
       const wallTuneOpen = this.wallTuneOpen !== null ? this.wallTuneOpen : (activeWallTab !== 'scene');
       const cssEditorOpen = this.cssEditorOpen !== null ? this.cssEditorOpen : Boolean((prefs.customCss || '').trim());
       const rimTuneOpen = Boolean(this.rimTuneOpen);
 
-      const isScenePresetMatched = sc => Boolean(sc?.patch) && Object.entries(sc.patch).every(([k, v]) => prefs[k] === v);
+      const isScenePresetMatched = sc => Boolean(sc?.patch) && Object.entries(sc.patch).every(([k, v]) => (!prefs.themeWall && k === 'wallpaper') || prefs[k] === v);
 
       const themeHtml = `
         <section class="pm-card">
           <div class="pm-card-head">
-            <h3>一键场景预设</h3>
-            <span class="pm-pill-tag">6 套高定组合</span>
+            <h3>场景预设</h3>
+            <span class="pm-pill-tag">6 套组合</span>
           </div>
           <div class="pm-grid-3">
             ${Object.entries(SCENE_PRESETS || {}).map(([id, sc]) => `
@@ -3382,6 +3516,8 @@
               <button type="button" class="pm-mini-act" data-theme-pick="native" aria-pressed="${activeThemeKey === 'native'}">原生跟随</button>
             </div>
           </div>
+          <label class="pm-srow"><span>切换主题时同步更换背景</span><input type="checkbox" role="switch" data-pref-bool="themeWall" ${prefs.themeWall ? 'checked' : ''}></label>
+          <span class="pm-sub-note">${prefs.themeWall ? '按场景预设或深浅主题绑定切换壁纸。' : '切换色板或场景时保留当前壁纸和轮播。'}</span>
           <div class="pm-theme-cols"><span>暗色 · 5</span><span>亮色 · 5</span></div>
           <div class="pm-theme-grid">
             ${['midnight', 'paper', 'cassette', 'linen', 'sakura', 'blossom', 'abyss', 'glacier', 'pine', 'celadon'].filter(id => PALETTES[id]).map(id => {
@@ -3485,7 +3621,7 @@
       const wallpaperHtml = `
         <section class="pm-card" data-darkroom-wall="true" data-wall-drop="1">
           <div class="pm-card-head">
-            <h3>${ic('image', 13)}轻量暗房壁纸台</h3>
+            <h3>${ic('image', 13)}壁纸设置</h3>
             <div class="pm-head-acts">
               ${surfState.localVideo && prefs.wallpaper === 'custom' ? `<button type="button" class="pm-mini-act" data-wall-video-toggle>${ic(surfState.wallVideoPaused ? 'sparkles' : 'clock', 11)}<span>${surfState.wallVideoPaused ? (surfState.videoReduced ? '本次播放' : '继续') : '暂停'}</span></button>` : ''}
               ${prefs.wallpaper !== 'off' ? `<span class="pm-pill-tag">${esc(activeWallBadge)}</span>` : ''}
@@ -3496,7 +3632,7 @@
           <div class="pm-wall-tabs" role="tablist" aria-label="壁纸来源">
             <button type="button" role="tab" data-wall-tab="scene" aria-selected="${activeWallTab === 'scene'}">动态光影 <em>${allScenes.length}</em></button>
             <button type="button" role="tab" data-wall-tab="static" aria-selected="${activeWallTab === 'static'}">静态微光 <em>${staticGrads.length}</em></button>
-            <button type="button" role="tab" data-wall-tab="slots" aria-selected="${activeWallTab === 'slots'}">本地暗房 <em>${slots.length}/6</em></button>
+            <button type="button" role="tab" data-wall-tab="slots" aria-selected="${activeWallTab === 'slots'}">本地暗房 <em>${used.size}/${order.length}</em></button>
           </div>
 
           ${activeWallTab === 'scene' ? `
@@ -3515,7 +3651,7 @@
             </div>
             <div class="pm-settings-grid">
               <div class="pm-srow">
-                <span>渲染画质（自动稳帧兜底）</span>
+                <span>画质（卡顿时自动降低）</span>
                 <div class="pm-mini-seg" style="flex-shrink:0">
                   ${[['smooth', '流畅'], ['balanced', '均衡'], ['crisp', '锐利']].map(([id, lbl]) => `<button type="button" data-wallquality-pick="${id}" aria-pressed="${(prefs.wallQuality || 'balanced') === id}">${lbl}</button>`).join('')}
                 </div>
@@ -3530,11 +3666,23 @@
                   <strong>${esc(g.name)}</strong>
                 </button>`).join('')}
             </div>
-            <span class="pm-sub-note">零 GPU 常驻消耗，低饱和静谧微光随当前明暗模式自适应融合。</span>
+            <span class="pm-sub-note">静态背景会随明暗模式调整，无需持续播放动画。</span>
           ` : `
             <div class="pm-darkroom-head">
-              <span class="pm-sub-lbl">拖到空白处新增，拖到指定槽位替换</span>
-              <span class="pm-darkroom-hint">≤25 MiB</span>
+              <span class="pm-sub-lbl">勾选至少两张 · 长按拖动排序</span>
+              <span class="pm-darkroom-hint">每个文件 ≤40 MiB</span>
+            </div>
+            <div class="pm-srow">
+              <div class="pm-mini-seg">
+                <button data-shuffle="0" aria-pressed="${!prefs.wallShuffle}">顺序循环</button>
+                <button data-shuffle="1" aria-pressed="${prefs.wallShuffle}">随机播放</button>
+              </div>
+              <button class="pm-mini-act" data-wall-start aria-pressed="${prefs.wallRun}" ${!prefs.wallRun && count < 2 ? 'disabled' : ''}>${prefs.wallRun ? '停止轮播' : '开始轮播'} · ${count}</button>
+            </div>
+            <div class="pm-srow"><span class="pm-sub-note">图片停留时间 · 视频播完切换</span>
+              <select class="pm-mini-act" data-pref-select="wallSeconds" aria-label="图片停留时间">
+                ${[5,10,15,30,60,300].map(t => `<option value="${t}" ${prefs.wallSeconds === t ? 'selected' : ''}>${t < 60 ? t+' 秒' : t/60+' 分钟'}</option>`).join('')}
+              </select>
             </div>
             <div class="pm-slot-grid">
               ${(() => {
@@ -3542,7 +3690,7 @@
                 const activeSlot = prefs.wallpaper === 'custom' && surfState.localName ? Number(surfState.wallSlot || prefs.wallSlot || 1) : 0;
                 const dBind = Number(prefs.wallSlotDark || 0);
                 const lBind = Number(prefs.wallSlotLight || 0);
-                return [1, 2, 3, 4, 5, 6].map(idx => {
+                return cells.map(idx => {
                   const rec = byIdx.get(idx);
                   const remote = surfState.wallMirrors?.find(s => s.slot === idx && !s.backupOnly);
                   const label = !remote ? '拖入 / 选择' : remote.localOnly ? '仅原工作台' : '等待同步';
@@ -3550,16 +3698,17 @@
                   const isAct = activeSlot === idx;
                   return `
                   <div class="pm-slot-cell${isAct ? ' is-active' : ''}${rec ? ' has-media' : ''}" data-wall-drop="1" data-wall-drop-slot="${idx}">
-                    <button type="button" class="pm-slot-main" data-wall-slot-pick="${idx}" aria-pressed="${isAct}" title="${rec ? esc(rec.name) : remote ? `0${idx} 槽 · ${label}，点击或拖入可替换` : `点击或拖入 0${idx} 号槽位`}">
+                    <button type="button" class="pm-slot-main" data-wall-slot-pick="${idx}" aria-pressed="${isAct}" title="${rec ? esc(rec.name) : remote ? `${num(idx)} 槽 · ${label}，点击或拖入可替换` : `点击或拖入 ${num(idx)} 号槽位`}">
                       ${rec
                         ? (rec.thumb
-                          ? `<img src="${rec.thumb}" alt="" class="pm-slot-thumb">`
-                          : `<span class="pm-slot-ph">${ic(rec.isVideo ? 'sparkles' : 'upload', 14)}<span>${rec.isVideo ? 'VIDEO' : 'IMAGE'}</span></span>`)
+                          ? `<img src="${rec.thumb}" alt="" class="pm-slot-thumb" draggable="false">`
+                          : `<span class="pm-slot-ph">${ic(rec.isVideo ? 'sparkles' : 'upload', 14)}<span>${rec.isVideo ? '视频' : '图片'}</span></span>`)
                         : `<span class="pm-slot-empty">${ic('upload', 12)}<span>${label}</span></span>`}
-                      <em class="pm-slot-num">0${idx}${mismatch ? ' · 版本不同' : ''}</em>
+                      <em class="pm-slot-num">${num(idx)}${mismatch ? ' · 版本不同' : ''}</em>
                       ${rec?.isVideo ? `<b class="pm-slot-vidtag">${rec.mime === 'video/webm' ? 'WebM' : 'MP4'}</b>` : ''}
                     </button>
                     ${rec ? `
+                      <input class="pm-check-wall" type="checkbox" data-wall-check="${idx}" aria-label="轮播 ${esc(rec.name)}" ${prefs.wallChecks.includes(idx) ? 'checked' : ''}>
                       <div class="pm-slot-bar">
                         <button type="button" class="pm-slot-act${dBind === idx ? ' is-on' : ''}" data-wall-bind-dark="${idx}" title="设为暗色主题专属壁纸">暗</button>
                         <button type="button" class="pm-slot-act${lBind === idx ? ' is-on' : ''}" data-wall-bind-light="${idx}" title="设为亮色主题专属壁纸">亮</button>
@@ -3573,7 +3722,7 @@
           `}
           ${activeWallTab === 'slots' ? (surfState.wallMirrors || []).filter(s => s.localOnly || s.backupVersion).map(s => `
             <div class="pm-srow pm-recovery">
-              <span>0${s.slot} 槽${s.localOnly ? ' · 新版仅保存在原工作台' : ''}${s.backupName ? `<br>旧备份 · ${esc(s.backupName)}` : ''}</span>
+              <span>${num(s.slot)} 槽${s.localOnly ? ' · 新版仅保存在原工作台' : ''}${s.backupName ? `<br>旧备份 · ${esc(s.backupName)}` : ''}</span>
               ${s.backupVersion ? `<button type="button" class="pm-mini-act" data-restore-wall="${s.slot}">找回到空槽</button>` : ''}
             </div>`).join('') : ''}
           ${this.wallNotice ? `<div class="pm-notice">${esc(this.wallNotice)}</div>` : ''}
@@ -3581,14 +3730,28 @@
 
         <section class="pm-card">
           <div class="pm-card-head">
-            <h3>画布通透与光学微调</h3>
+            <h3>透明度与背景效果</h3>
+            ${look ? `<span class="pm-pill-tag">仅当前壁纸 · ${num(surfState.wallSlot)}</span>` : ''}
             ${prefs.wallpaper === 'off' ? '<span class="pm-pill-tag">当前纯净哑光</span>' : ''}
           </div>
+          ${look ? `
+            <div class="pm-srow"><span>显示方式</span>
+              <div class="pm-mini-seg" role="group" aria-label="壁纸显示方式">
+                ${[['cover','铺满'],['contain','完整显示'],['scale-down','原始大小']].map(([id, name]) =>
+                  `<button type="button" data-wall-fit="${id}" aria-pressed="${look.fit === id}">${name}</button>`).join('')}
+              </div>
+            </div>
+            <span class="pm-sub-note">${look.fit === 'cover' ? '铺满窗口，画面边缘可能被裁切。' : look.fit === 'contain' ? '等比缩放，保留完整画面，边缘可能留空。' : '小图和视频不放大，超出窗口时等比缩小。'}</span>
+            <div class="pm-sliders" data-local-look>
+              ${this.renderSlider({ key: 'wallBlur', label: '壁纸模糊', min: 0, max: 32, value: look.wallBlur, unit: 'px' })}
+              ${this.renderSlider({ key: 'wallDim', label: '壁纸压暗', min: 0, max: 80, value: look.wallDim, unit: '%' })}
+              ${this.renderSlider({ key: 'convScrim', label: '聊天画布遮罩', min: 0, max: 100, value: look.convScrim, unit: '%' })}
+            </div>` : ''}
           <div class="pm-sliders">
-            ${this.renderSlider({ key: 'convScrim', label: '画布不透明度', min: 30, max: 94, value: prefs.convScrim, unit: '%' })}
-            ${this.renderSlider({ key: 'panelOpacity', label: '浮窗与面板不透明度', min: 45, max: 98, value: prefs.panelOpacity ?? 82, unit: '%' })}
+            ${look ? '' : this.renderSlider({ key: 'convScrim', label: '画布不透明度', min: 30, max: 94, value: prefs.convScrim, unit: '%' })}
+            ${this.renderSlider({ key: 'panelOpacity', label: '通用面板不透明度', min: 45, max: 98, value: prefs.panelOpacity ?? 82, unit: '%' })}
           </div>
-          <div class="pm-fold" data-open="${Boolean(wallTuneOpen)}">
+          ${look ? '' : `<div class="pm-fold" data-open="${Boolean(wallTuneOpen)}">
             <button type="button" class="pm-fold-head" data-toggle-wall-tune aria-expanded="${Boolean(wallTuneOpen)}">
               <span>模糊与暗角微调</span>
               <span class="pm-fold-r"><span>${prefs.wallBlur}px · ${prefs.wallDim}%</span>${ic('chevronDown', 12)}</span>
@@ -3598,7 +3761,15 @@
                 ${this.renderSlider({ key: 'wallBlur', label: '背板模糊', min: 0, max: 32, value: prefs.wallBlur, unit: 'px', dim: prefs.wallpaper === 'off' })}
                 ${this.renderSlider({ key: 'wallDim', label: '暗角压暗', min: 0, max: 80, value: prefs.wallDim, unit: '%', dim: prefs.wallpaper === 'off' })}
               </div>` : ''}
-          </div>
+          </div>`}
+        </section>
+        <section class="pm-card">
+          <div class="pm-srow"><strong>输入框与右侧浮窗</strong><button class="pm-mini-act" data-glass-reset>恢复跟随主题</button></div>
+          ${[['input','输入框'],['dock','右侧浮窗']].map(([key,name])=>`
+            <div class="pm-sliders">
+              ${this.renderSlider({key:key+'Opacity', label:name+'不透明度', min:0, max:100, value:prefs[key+'Opacity'] ?? (key==='input' ? 95 : prefs.panelOpacity),unit:'%'})}
+              ${this.renderSlider({key:key+'Blur', label:name+'背景模糊', min:0, max:32, value:prefs[key+'Blur'] ?? (key==='input' ? 16 : 20),unit:'px'})}
+            </div>`).join('')}
         </section>
       `;
 
@@ -3641,7 +3812,7 @@
             <label class="pm-srow"><span>右侧悬浮概览卡</span><input type="checkbox" role="switch" data-pref-bool="rightDock" ${prefs.rightDock !== false ? 'checked' : ''}></label>
             <label class="pm-srow"><span>显示任务进度 3D 球</span><input type="checkbox" role="switch" data-pref-bool="showTaskOrb" ${prefs.showTaskOrb !== false ? 'checked' : ''} ${prefs.rightDock ? '' : 'disabled'}></label>
             <label class="pm-srow"><span>右侧栏收起时显示对话内执行轨</span><input type="checkbox" role="switch" data-pref-bool="showTurnCard" ${prefs.showTurnCard !== false ? 'checked' : ''}></label>
-            <label class="pm-srow"><span>每轮回复同行微遥测</span><input type="checkbox" role="switch" data-pref-bool="turnFooterStats" ${prefs.turnFooterStats !== false ? 'checked' : ''}></label>
+            <label class="pm-srow"><span>在回复旁显示用量、速度和估算费用</span><input type="checkbox" role="switch" data-pref-bool="turnFooterStats" ${prefs.turnFooterStats !== false ? 'checked' : ''}></label>
             <label class="pm-srow"><span>右侧轮次导轨与书签</span><input type="checkbox" role="switch" data-pref-bool="turnRail" ${prefs.turnRail ? 'checked' : ''}></label>
             <label class="pm-srow"><span>输入框上方 Git 分支栏</span><input type="checkbox" role="switch" data-pref-bool="showGitBar" ${prefs.showGitBar ? 'checked' : ''}></label>
             <label class="pm-srow"><span>沉浸专注模式（隐藏侧栏 · Alt+Z）</span><input type="checkbox" role="switch" data-pref-bool="focusMode" ${prefs.focusMode ? 'checked' : ''}></label>
@@ -3726,17 +3897,17 @@
       const gSec = ['chat', 'perf', 'diag'].includes(this.guardSec) ? this.guardSec : 'chat';
       const guardChatHtml = `
         <section class="pm-card">
-          <div class="pm-card-head"><h3>${ic('shield', 13)}上下文护航</h3></div>
+          <div class="pm-card-head"><h3>${ic('shield', 13)}上下文管理</h3></div>
           <div class="pm-settings-grid">
-            <label class="pm-srow"><span>上下文 ≥75% 顶部交接护航</span><input type="checkbox" role="switch" data-pref-bool="ctxGuard" ${prefs.ctxGuard !== false ? 'checked' : ''}></label>
+            <label class="pm-srow"><span>上下文占用达到 75% 时在顶部提醒交接</span><input type="checkbox" role="switch" data-pref-bool="ctxGuard" ${prefs.ctxGuard !== false ? 'checked' : ''}></label>
             <div class="pm-srow">
-              <span>达阈值 3s 自动压缩（/compact）</span>
+              <span>达到设定比例 3 秒后自动压缩（/compact）</span>
               <div class="pm-mini-seg" style="flex-shrink:0">
                 ${[[0, '关'], [75, '75%'], [80, '80%'], [85, '85%'], [90, '90%']].map(([v, lbl]) => `<button type="button" data-autocompact-pick="${v}" aria-pressed="${Number(prefs.autoCompactThreshold || 0) === v}">${lbl}</button>`).join('')}
               </div>
             </div>
             <label class="pm-srow"><span>切会话自动暂存未发送草稿（纯内存）</span><input type="checkbox" role="switch" data-pref-bool="sessionDraftGuard" ${prefs.sessionDraftGuard !== false ? 'checked' : ''}></label>
-            <label class="pm-srow"><span>前缀缓存骤降轻提醒（自动排除首轮与压缩）</span><input type="checkbox" role="switch" data-pref-bool="cacheDropGuard" ${prefs.cacheDropGuard !== false ? 'checked' : ''}></label>
+            <label class="pm-srow"><span>缓存命中率骤降时提醒（首轮和压缩后除外）</span><input type="checkbox" role="switch" data-pref-bool="cacheDropGuard" ${prefs.cacheDropGuard !== false ? 'checked' : ''}></label>
           </div>
         </section>
 
@@ -3766,7 +3937,7 @@
           return { fps: scaleDrop ? 60 : topFps, qual: 'balanced', title: scaleDrop ? '稳帧优先建议' : '独显宽裕推荐', reason: scaleDrop ? '检测到动态壁纸轻度降档' : '独显与内存充裕' };
         }
         if (perf.gpuTier === 'mid') {
-          return { fps: scaleDrop ? 30 : 60, qual: 'balanced', title: '均衡流畅推荐', reason: scaleDrop ? '检测到轻度降档' : '甜点性能区间' };
+          return { fps: scaleDrop ? 30 : 60, qual: 'balanced', title: '均衡流畅推荐', reason: scaleDrop ? '检测到轻度降档' : '适合均衡画质' };
         }
         return { fps: 60, qual: 'smooth', title: '核显顺滑推荐', reason: '兼顾流畅与低功耗' };
       })();
@@ -3774,10 +3945,10 @@
       const perfMatched = curFps === perfRec.fps && (prefs.wallQuality || 'balanced') === perfRec.qual;
       const memReadout = memPct != null
         ? `${memUsed.toFixed(1)} / ${Math.round(memTotal)}G`
-        : (memTotal > 0 ? `≥${Math.round(memTotal)} GB` : '等待守护进程');
+        : (memTotal > 0 ? `≥${Math.round(memTotal)} GB` : '等待后台连接');
       const fpsReadout = perf.actualFps != null
         ? `${perf.actualFps} FPS${scaleDrop ? ` · 降档${Math.round(perf.autoScale * 100)}%` : ''}`
-        : (AMBIENT_SCENES?.[prefs.wallpaper] ? '已休眠 0 FPS' : '静态零负载');
+        : (AMBIENT_SCENES?.[prefs.wallpaper] ? '已休眠 0 FPS' : '静态壁纸');
 
       const guardPerfHtml = `
         <section class="pm-card">
@@ -3823,7 +3994,7 @@
 
         <section class="pm-card pm-perf-card" data-perf-advisor="true">
           <div class="pm-card-head">
-            <h3>本机算力参考</h3>
+            <h3>本机性能参考</h3>
             <span class="pm-perf-gpu" title="${esc(perf.gpuName || '图形设备')}">${esc(perf.gpuName || '默认图形设备')}</span>
           </div>
           <div class="pm-perf-grid">
@@ -3833,8 +4004,8 @@
               ${memPct != null ? `<div class="pm-perf-bar"><i style="width:${Math.min(100, memPct)}%"></i></div>` : ''}
             </div>
             <div class="pm-perf-cell">
-              <small>Codex 页面堆</small>
-              <b>${perf.jsHeapMb != null ? `${perf.jsHeapMb} MB` : '零开销待测'}</b>
+              <small>页面脚本内存</small>
+              <b>${perf.jsHeapMb != null ? `${perf.jsHeapMb} MB` : '暂未测得'}</b>
             </div>
             <div class="pm-perf-cell" data-tone="${scaleDrop ? 'warn' : 'ok'}">
               <small>壁纸实测帧率</small>
@@ -3858,25 +4029,25 @@
           const hh = this.getHostHealth?.();
           if (!hh) return '';
           const a = hh.anchors || {};
-          const stText = hh.overall === 'healthy' ? '全锚点健康' : (hh.overall === 'degraded' ? '部分降级' : '锚点异常');
+          const stText = hh.overall === 'healthy' ? '界面识别正常' : (hh.overall === 'degraded' ? '部分功能受限' : '界面识别异常');
           const verStr = hh.codexVersion && hh.codexVersion !== 'unknown' ? `OpenAI Codex v${hh.codexVersion}` : '等待客户端版本探测';
           const items = [
             ['输入框', a.composer?.ok ? (a.composer.selector === 'fallback:editor-ancestor' ? 'warn' : 'true') : 'false', `选择器: ${a.composer?.selector || 'none'} (${a.composer?.w || 0}×${a.composer?.h || 0})`],
             ['编辑器', a.editor?.ok ? 'true' : 'false', `编辑区: ${a.editor?.tag || 'none'}`],
-            ['侧栏入口', a.sidebar?.ok ? 'true' : 'false', a.sidebar?.ok ? 'Pulse 星台侧栏入口正常' : '未命中侧栏入口'],
+            ['侧栏入口', a.sidebar?.ok ? 'true' : 'false', a.sidebar?.ok ? 'Pulse 星台侧栏入口正常' : '未找到侧栏入口'],
             ['消息流', a.transcript?.ok ? 'true' : 'false', `当前识别 ${a.transcript?.turns || 0} 轮对话`],
             ['右侧避让', a.rightPane?.ok ? 'true' : 'false', a.rightPane?.dockVisible ? '右侧浮窗显示中' : '已自动避让或收起'],
-            ['原生环槽', a.nativeCtxSlot?.ok ? 'true' : 'false', a.nativeCtxSlot?.ok ? '原生上下文环自动隐藏槽位正常' : '未检测到原生尾部控制槽位']
+            ['原生上下文图标', a.nativeCtxSlot?.ok ? 'true' : 'false', a.nativeCtxSlot?.ok ? '已找到原生上下文图标' : '未找到原生上下文图标']
           ];
           return `
         <section class="pm-card" data-host-health-card="true">
           <div class="pm-card-head">
-            <h3>宿主健康自检</h3>
+            <h3>界面兼容性检查</h3>
             <span class="pm-diag-badge" data-st="${esc(hh.overall)}">${esc(stText)} · ${hh.okCount}/${hh.totalCount}</span>
           </div>
           <div class="pm-diag-meta">
             <span>客户端 <code>${esc(verStr)}</code></span>
-            <span>视口 <code>${esc(hh.viewport)}</code></span>
+            <span>窗口尺寸 <code>${esc(hh.viewport)}</code></span>
           </div>
           <div class="pm-diag-grid">
             ${items.map(([lbl, okState, tip]) => `<span class="pm-diag-pill" data-ok="${okState}" title="${esc(tip)}"><i></i>${esc(lbl)}</span>`).join('')}
@@ -3884,7 +4055,7 @@
           <div class="pm-btn-row">
             <button type="button" class="pm-ghost-btn" data-recheck-health>${ic('pulse', 12)}<span>重新检测</span></button>
             <button type="button" class="pm-ghost-btn" data-copy-diag>${ic('clipboard', 12)}<span>复制诊断快照</span></button>
-            <span class="pm-mirror-tag">更新后 3 秒自查 · 严格脱敏</span>
+            <span class="pm-mirror-tag">更新后自动检查 · 诊断已脱敏</span>
           </div>
         </section>`;
         })()}
@@ -3935,6 +4106,7 @@
     }
 
     destroy() {
+      this.endSort?.();
       this.stopDockPreview?.();
       window.removeEventListener('blur', this.stopDockPreview);
       this.clearPromptHistory();

@@ -2,17 +2,19 @@
 
 **看任务进度，查剩余额度，接着上次的对话做。**
 
-[下载 Windows x64 安装包](https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.0/Codex-Pulse-v1.0.0-win-x64.zip) · [下载交互图文指南](https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.0/Codex-Pulse-V1-guide.html) · [安装](#安装) · [进度](#任务进度) · [额度](#用量与额度) · [提示词](#追问与提示词) · [交接](#搜索与交接) · [文件](#消息与文件) · [外观](#主题与伙伴) · [备份](#备份与隐私)
+[下载 Windows x64 安装包](https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.1/Codex-Pulse-v1.0.1-win-x64.zip) · [下载交互图文指南](https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.1/Codex-Pulse-V1-guide.html) · [安装](#安装) · [进度](#任务进度) · [额度](#用量与额度) · [提示词](#追问与提示词) · [交接](#搜索与交接) · [文件](#消息与文件) · [外观](#主题与伙伴) · [备份](#备份与隐私)
 
 ![黑曜石墨与液态水银背景下的工作区、任务进度和输入框](docs/showcase/workspace.png)
 
 *图中的项目、对话和用量均为示例。*
 
+**V1.0.1 · 12 月 24 日更新**　[本地壁纸](#主题与伙伴)支持图片和视频混播，最多 21 个，切换时平滑叠化。换色板时可以继续播放当前视频。执行轨和工具统计会显示「读取文件」「修改文件」等具体操作。
+
 ## 安装
 
 Windows 10 / 11（x64） · Microsoft Store 版 Codex · [Node.js](https://nodejs.org/) 22 或以上
 
-1. 将安装包 `Codex-Pulse-v1.0.0-win-x64.zip` 完整解压到固定文件夹。正式版本可从[发布页](https://github.com/3ALLBUY14/Codex-Pulse/releases/latest)下载。
+1. 将安装包 `Codex-Pulse-v1.0.1-win-x64.zip` 完整解压到固定文件夹。正式版本可从[发布页](https://github.com/3ALLBUY14/Codex-Pulse/releases/latest)下载。
 2. 双击 `一键安装并启动.cmd`，等到 100%。
 3. 从桌面打开 **Codex (Pulse 插件版)**，按 `Alt + P` 进入星台。
 
@@ -69,6 +71,8 @@ Windows 10 / 11（x64） · Microsoft Store 版 Codex · [Node.js](https://nodej
 
 **收起看光点，展开找圆环。** 任务球显示当前步骤，出现「等待操作确认」时回到对话处理。
 
+侧栏的冰蓝点表示有未读回复，绿勾只在任务完成后的 10 秒内显示。需要确认时显示琥珀色菱形，需要处理的异常显示红色感叹号。
+
 | 分组内有任务运行 | 正在运行的对话 |
 | :---: | :---: |
 | ![分组内有任务运行](docs/showcase/group.gif) | ![正在运行的对话](docs/showcase/ring.gif) |
@@ -78,7 +82,7 @@ Windows 10 / 11（x64） · Microsoft Store 版 Codex · [Node.js](https://nodej
 <details>
 <summary>查看步骤、用时和其他助手的进度</summary>
 
-收起右栏，输入框上方仍显示执行轨。多助手任务可在「概览 → 实时与体检 → 子代理编队监控」查看。
+收起右栏，输入框上方仍显示当前任务的执行轨。展开后可以查看每步操作和用时。「工作台 → 工具调用统计」按操作分类展示次数、占比和平均耗时，最近操作则显示单次耗时。多助手任务可在「概览 → 实时与体检 → 子代理编队监控」查看。
 
 ![收起右栏后的执行轨](docs/showcase/rail.png)
 
@@ -279,7 +283,13 @@ Windows 10 / 11（x64） · Microsoft Store 版 Codex · [Node.js](https://nodej
 
 ## 主题与伙伴
 
-在「定制」里选「主题配色」，再去「壁纸暗房」选背景。点缀色和流光跟随主题，警告、错误和完成状态保留原色。
+在「定制 → 主题配色 → 主题色板」中，「切换主题时同步更换背景」默认关闭。换色板、套用场景预设时，当前壁纸和轮播都会保留。打开开关后，可用壁纸卡片上的「暗」「亮」分别绑定深浅主题。
+
+**设置壁纸轮播**
+
+1. 进入「定制 → 壁纸暗房 → 本地暗房」。点击空位或拖入图片、视频，每个文件最多 40 MiB。初始显示 6 个位置，放满后自动增加一个空位，最多 21 个。
+2. 勾选至少两张卡片。长按缩略图拖动排序，选择「顺序循环」或「随机播放」，再点「开始轮播」。
+3. 图片默认停留 30 秒，时间可调。视频播放一遍后切换。随机模式每轮播完所有已选壁纸，再重新打乱。手动切换和轮播都会等下一张图片或视频首帧就绪后再叠化。开启系统「减少动态效果」后仍保留较短的叠化。
 
 | 黑曜石墨 × 液态水银 | 陶瓷暖纸 × 流彩珠母 |
 | :---: | :---: |
@@ -292,9 +302,17 @@ Windows 10 / 11（x64） · Microsoft Store 版 Codex · [Node.js](https://nodej
 | :---: | :---: |
 | ![5 套深色、5 套浅色或跟随原生](docs/showcase/themes.png) | ![点缀色、鼠标光与输入框流光](docs/showcase/glow.png) |
 
-| 8 款动态场景 | 6 个本地图片或视频槽位 |
+| 8 款动态场景 | 已勾选 4 张壁纸随机播放，第 7 个位置可继续添加 |
 | :---: | :---: |
-| ![8 款动态场景](docs/showcase/scenes.png) | ![6 个本地图片或视频槽位](docs/showcase/wallpaper.png) |
+| ![8 款动态场景](docs/showcase/scenes.png) | ![本地暗房的播放模式、停留时间和多选卡片](docs/showcase/wallpaper.png) |
+
+每张本地壁纸分别记住显示方式、模糊、压暗和画布遮罩。新素材默认铺满，模糊与压暗为 0，遮罩为 20%。想保留全画面可选「完整显示」，不想放大小图或低分辨率视频可选「原始大小」。
+
+在「壁纸暗房」下方可以分别调整输入框和右侧浮窗的不透明度、背景模糊，四项都能调到 0。点击「恢复跟随主题」即可恢复默认外观。
+
+| 当前壁纸的清晰度和显示方式 | 输入框和右侧浮窗 |
+| :---: | :---: |
+| ![默认铺满，聊天画布遮罩 20%](docs/showcase/wall-fit.png) | ![输入框和右侧浮窗独立调节](docs/showcase/wall-glass.png) |
 
 </details>
 

@@ -319,14 +319,18 @@ function collectAliases(sources) {
   for (const args of sources) scan.minifySafe(...args);
   const map = new Map(), declarations = [];
   let next = 0;
-  const used = new Set(sources.flatMap(([s]) => s.match(/\$z\w*/g) || []));
+  // Keep the extra dictionary compact without changing any property names.
+  const used = new Set([...MEMBER_KEYS.values(), ...sources.flatMap(([s]) => s.match(/\$\w+/g) || [])]);
+  const shortId = i => i < MEMBER_LETTERS.length ** 2
+    ? '$' + MEMBER_LETTERS[Math.floor(i / MEMBER_LETTERS.length)] + MEMBER_LETTERS[i % MEMBER_LETTERS.length]
+    : '$z' + i.toString(36);
   for (const [token, n] of usage) {
     if (n < 2) continue;
     const prop = token[0] === '.';
-    let id = '$z' + next.toString(36);
-    while (used.has(id)) id = '$z' + (++next).toString(36);
+    let id = shortId(next);
+    while (used.has(id)) id = shortId(++next);
     const ref = prop ? '[' + id + ']' : id;
-    const decl = ',' + id + '=' + (prop ? JSON.stringify(token.slice(1)) : token);
+    const decl = ',' + id + '=' + (prop ? JSON.stringify(token.slice(1)) : GLOBAL_READS.has(token) ? 'globalThis.' + token : token);
     if ((Buffer.byteLength(token) - ref.length) * n <= Buffer.byteLength(decl)) continue;
     map.set(token, ref);
     declarations.push(decl);
@@ -335,6 +339,8 @@ function collectAliases(sources) {
   return { entries: map, replace: token => map.get(token) || token, header: declarations.join('') };
 }
 
+// Only pool global reads in call/member positions, never property names or bindings.
+const GLOBAL_READS = new Set(['Math','Number','Boolean','String','Array','Object','window','document','JSON','parseFloat']);
 function createBuildContext(packCss = true, aliasMembers = packCss, intern = null) {
   const cssSlots = [];
   const cssSubSlots = [];
@@ -562,6 +568,9 @@ function createBuildContext(packCss = true, aliasMembers = packCss, intern = nul
           const ref = MEMBER_KEYS.has(w) ? '[' + MEMBER_KEYS.get(w) + ']' : intern('.' + w);
           // Keep ?. before a computed access; plain .name includes its own dot.
           out = (optional && ref[0] === '[' ? out : out.slice(0, -1)) + ref;
+        } else if (intern && prevTok !== '.' && ((GLOBAL_READS.has(w) && /[.(]/.test(code[j] || '')) ||
+          (['true','false','null'].includes(w) && !/^\s*:/.test(code.slice(j))))) {
+          out += intern(w);
         } else out += w;
         prevTok = w; i = j; continue;
       }

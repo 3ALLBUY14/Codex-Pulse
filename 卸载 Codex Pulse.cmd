@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title Codex Pulse V1.0.0 - Uninstall
+title Codex Pulse V1.0.1 - Uninstall
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" -UninstallAll
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (

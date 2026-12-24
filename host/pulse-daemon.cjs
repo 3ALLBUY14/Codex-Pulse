@@ -16,6 +16,7 @@ const STATE_DIR = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 
 const LOCK_FILE = path.join(STATE_DIR, 'daemon.json');
 const PREFS_FILE = path.join(STATE_DIR, 'prefs.json');
 const PREFS_BAK_FILE = path.join(STATE_DIR, 'prefs.bak.json');
+const WALL_LIMIT = 21;
 const WALL_DIR = path.join(STATE_DIR, 'wallpapers');
 const MAX_HOST_WALL_BYTES = 12 * 1024 * 1024;
 
@@ -97,7 +98,7 @@ function writeWallIndex(idx, wallDir = WALL_DIR) {
 function listHostWallpaperMeta(wallDir = WALL_DIR) {
   const idx = readWallIndex(wallDir);
   const out = [];
-  for (let s = 1; s <= 6; s++) {
+  for (let s = 1; s <= WALL_LIMIT; s++) {
     const local = idx['local_' + s];
     const backup = idx['backup_' + s];
     const hasBackup = backup && fs.existsSync(path.join(wallDir, `slot_${s}.previous.bin`));
@@ -125,7 +126,7 @@ function listHostWallpaperMeta(wallDir = WALL_DIR) {
 function markLocalWallpaperSlot(cmd, wallDir = WALL_DIR) {
   const slot = Number(cmd?.slot);
   try {
-    if (!Number.isInteger(slot) || slot < 1 || slot > 6 || !cmd.version) return { ok: false };
+    if (!Number.isInteger(slot) || slot < 1 || slot > WALL_LIMIT || !cmd.version) return { ok: false };
     const idx = readWallIndex(wallDir);
     const old = idx[slot];
     const bin = path.join(wallDir, `slot_${slot}.bin`);
@@ -155,7 +156,7 @@ function markLocalWallpaperSlot(cmd, wallDir = WALL_DIR) {
 function saveHostWallpaperSlot(cmd, wallDir = WALL_DIR) {
   try {
     const slot = Number(cmd?.slot);
-    if (!Number.isInteger(slot) || slot < 1 || slot > 6) return { ok: false, reason: 'invalid-slot' };
+    if (!Number.isInteger(slot) || slot < 1 || slot > WALL_LIMIT) return { ok: false, reason: 'invalid-slot' };
     const raw = String(cmd?.dataUrl || '');
     const m = raw.match(/^data:([^;]+);base64,(.+)$/s);
     if (!slot || !m) return { ok: false, reason: 'invalid-payload' };
@@ -187,7 +188,7 @@ function saveHostWallpaperSlot(cmd, wallDir = WALL_DIR) {
 function loadHostWallpaperSlot(slotNum, wallDir = WALL_DIR, backupVersion = '') {
   try {
     const slot = Number(slotNum);
-    if (!Number.isInteger(slot) || slot < 1 || slot > 6) return { ok: false, reason: 'invalid-slot' };
+    if (!Number.isInteger(slot) || slot < 1 || slot > WALL_LIMIT) return { ok: false, reason: 'invalid-slot' };
     const idx = readWallIndex(wallDir);
     const rec = backupVersion ? idx['backup_' + slot] : idx[slot];
     if (!rec || (backupVersion ? rec.version !== backupVersion : idx['local_' + slot])) return { ok: false, slot };
@@ -213,7 +214,7 @@ function loadHostWallpaperSlot(slotNum, wallDir = WALL_DIR, backupVersion = '') 
 function deleteHostWallpaperSlot(slotNum, wallDir = WALL_DIR) {
   try {
     const slot = Number(slotNum);
-    if (!Number.isInteger(slot) || slot < 1 || slot > 6) return { ok: false, reason: 'invalid-slot' };
+    if (!Number.isInteger(slot) || slot < 1 || slot > WALL_LIMIT) return { ok: false, reason: 'invalid-slot' };
     const binFile = path.join(wallDir, `slot_${slot}.bin`);
     try { if (fs.existsSync(binFile)) fs.unlinkSync(binFile); } catch {}
     const idx = readWallIndex(wallDir);

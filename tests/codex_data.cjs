@@ -54,7 +54,88 @@ async function testPasteDispatch() {
   console.log('PASS CDP paste dispatch, receipt and target isolation');
 }
 
+function testExecutionSteps() {
+  const { SessionFileParser } = require('../host/codex-data.cjs');
+  const id = '11111111-2222-4333-8444-555555555555';
+  const parser = new SessionFileParser('rollout-' + id + '.jsonl');
+  const engine = new CodexDataEngine(process.cwd(), { fetchQuota: false, cachePath: false });
+  engine.parsers.set(parser.filename, parser);
+  const send = (type, payload) => parser.processLine(JSON.stringify({ type, payload, timestamp: new Date().toISOString() }));
+  send('session_meta', { id });
+  send('event_msg', { type: 'task_started', turn_id: id });
+  const cases = [
+    ['exec', 'await tools.exec_command({cmd:"rg -n title src/optics-vial.js"})', '搜索代码 · optics-vial.js'],
+    ['exec', 'rg -n password.py', '搜索代码'],
+    ['exec', 'Get-Content -Encoding utf8 src/pulse-plugin.js', '读取文件 · pulse-plugin.js'],
+    ['exec', 'Get-Content D:\\private\\credentials.json', '读取文件'],
+    ['exec', 'await tools.apply_patch(`*** Begin Patch\n*** Update File: src/main.js\n@@\n+secret`)', '修改文件 · main.js'],
+    ['exec', 'node build.cjs', '构建项目'],
+    ['exec', 'python -B tests/layout_batch5_browser.py', '运行测试 · layout_batch5_browser.py'],
+    ['exec', 'fetch("https://example.com/?token=secret")', '执行脚本'],
+    ['wait', '', '等待执行结果'],
+    ['request_user_input_async', '', '向你提问'],
+    ['sleep', '', '定时等待']
+  ];
+  for (const [name, input, label] of cases) {
+    send('response_item', { type: 'custom_tool_call', name, input, call_id: 'test' });
+    assert.equal(parser.turnTools.at(-1).label, label);
+    send('response_item', { type: 'custom_tool_call_output', call_id: 'test' });
+    assert.equal(parser.toolHistory.at(-1).label, label);
+  }
+  const ledger = engine.snapshot({ uiThreadId: id }).tools;
+  assert.equal(ledger.byAction.reduce((n, row) => n + row.count, 0), cases.length);
+  assert.equal(ledger.byAction.find(t => t.name === '读取文件').count, 2);
+  assert.equal(ledger.byName.find(t => t.name === 'exec').count, 8);
+  assert.doesNotMatch(JSON.stringify(ledger), /password|secret|credentials|private|example\.com/);
+  assert.ok(ledger.recent.some(t => t.label === '修改文件 · main.js'));
+  parser.offset = 123;
+  const cache = parser.toCache();
+  const warm = new SessionFileParser(parser.filename);
+  assert.ok(warm.hydrateCache(cache));
+  assert.deepEqual(warm.toolHistory, parser.toolHistory);
+  const old = { ...cache, toolHistory: cache.toolHistory.map(({ label, ...rest }) => rest) };
+  assert.ok(warm.hydrateCache(old));
+  assert.equal(warm.toolHistory[0].label, '执行脚本');
+  assert.equal(warm.toolHistory.at(-2).label, '向你提问');
+  const recentEngine = new CodexDataEngine(process.cwd(), { fetchQuota: false, cachePath: false });
+  recentEngine._cacheMap.set(parser.filename, { ...old, updatedAt: Date.now() });
+  assert.equal(recentEngine.getOrCreateParser(parser.filename).offset, 0);
+  send('response_item', { type: 'function_call', name: 'exec_command', arguments: '{"cmd":"git diff --check"}' });
+  assert.equal(parser.turnTools.at(-1).label, '检查代码差异');
+  send('event_msg', { type: 'exec_command_begin', command: ['pwsh', '-Command', 'git status --short'] });
+  assert.equal(parser.turnTools.at(-1).label, '查看工作区状态');
+  send('event_msg', { type: 'task_complete' });
+  const session = () => engine.snapshot({ uiThreadId: id }).session;
+  assert.equal(session().activePhase, 'completed');
+  assert.doesNotMatch(JSON.stringify(parser.turnTools), /password|secret|credentials|private|example\.com/);
+  parser.completedAt -= 7000;
+  assert.equal(session().activePhase, 'idle');
+  assert.equal(session().turnSteps.doneCount, 6);
+  const row = () => engine.snapshot({ threadId: id }).sessionsList.find(it => it.threadId === id);
+  assert.equal(row().completedAt, parser.completedAt);
+  send('event_msg', { type: 'task_started' });
+  send('event_msg', { type: 'exec_command_begin', call_id: 'retry' });
+  send('event_msg', { type: 'exec_command_end', call_id: 'retry', exit_code: 1 });
+  assert.equal(engine.snapshot({ uiThreadId: id }).tools.byAction.find(t => t.name === '执行终端命令').errors, 1);
+  assert.equal(row().status, 'running');
+  send('event_msg', { type: 'task_complete' });
+  assert.equal(row().status, 'completed');
+  send('event_msg', { type: 'task_started' });
+  send('event_msg', { type: 'turn_aborted', reason: 'user_cancelled' });
+  assert.equal(row().status, 'idle');
+  send('event_msg', { type: 'task_started' });
+  send('event_msg', { type: 'turn_aborted', reason: 'timeout' });
+  assert.equal(row().status, 'error');
+  send('event_msg', { type: 'task_started' });
+  assert.equal(row().status, 'running');
+  send('event_msg', { type: 'turn_failed' });
+  assert.equal(row().status, 'error');
+  send('event_msg', { type: 'task_complete' });
+  assert.equal(row().status, 'completed');
+}
+
 async function main() {
+  testExecutionSteps();
   await testPasteDispatch();
   // 1. Unit tests on synthetic isolated .codex fixture (dedup, models, heatmap, tools, quota pace)
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-pulse-data-'));
@@ -442,6 +523,7 @@ async function main() {
         assert.equal(bSnap.backgroundTasks.items[0].threadId, bgWaitId, 'waiting session must sort ahead of running');
         assert.equal(bSnap.backgroundTasks.items[1].threadId, bgRunId);
         assert.equal(bSnap.backgroundTasks.items[1].activeToolName, 'pytest');
+        assert.equal(bSnap.backgroundTasks.items[1].activeToolLabel, '运行测试');
         assert.ok(!bSnap.backgroundTasks.items.some(x => x.threadId === fgId), 'foreground session must not appear in backgroundTasks');
         assert.ok(!bSnap.backgroundTasks.items.some(x => x.threadId === bgStaleId), 'stale ghost session must not appear in backgroundTasks');
         // Per-window thread override & New Chat zero-state must keep global telemetry intact
@@ -619,7 +701,13 @@ async function main() {
     assert.equal(saveHostWallpaperSlot(oldWall, wDir).ok, true);
     const localWall = { slot: 2, version: 'v2', name: 'large.mp4', size: 13 * 1024 * 1024, mime: 'video/mp4' };
     assert.equal(markLocalWallpaperSlot(localWall, wDir).ok, true);
-    for (const bad of [0, 7, 2.5, undefined]) {
+    for (const slot of [7, 21]) {
+      assert.ok(saveHostWallpaperSlot({ ...oldWall, slot }, wDir).ok);
+      assert.ok(listHostWallpaperMeta(wDir).some(s => s.slot === slot));
+      assert.equal(loadHostWallpaperSlot(slot, wDir).dataUrl, tinyPng);
+      assert.ok(deleteHostWallpaperSlot(slot, wDir).ok);
+    }
+    for (const bad of [0, 22, 2.5, undefined]) {
       assert.equal(saveHostWallpaperSlot({ ...oldWall, slot: bad }, wDir).ok, false);
       assert.equal(markLocalWallpaperSlot({ ...localWall, slot: bad }, wDir).ok, false);
       assert.equal(loadHostWallpaperSlot(bad, wDir).ok, false);

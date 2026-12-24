@@ -1,9 +1,9 @@
 {
   "name": "codex-pulse",
-  "version": "1.0.0",
-  "displayVersion": "V1.0.0",
-  "releaseId": "codex-pulse-v1.0.0-signed",
-  "description": "Codex Pulse V1.0.0 · 在 Windows 版 Codex 中跟进任务、查看额度、整理对话和定制工作区",
+  "version": "1.0.1",
+  "displayVersion": "V1.0.1",
+  "releaseId": "codex-pulse-v1.0.1-signed",
+  "description": "Codex Pulse V1.0.1 · 在 Windows 版 Codex 中跟进任务、查看额度、整理对话和定制工作区",
   "license": "GPL-3.0-only",
   "author": "ALL BUYBUY",
   "homepage": "https://github.com/3ALLBUY14/Codex-Pulse#readme",

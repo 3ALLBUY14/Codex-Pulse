@@ -248,12 +248,12 @@ function normalizeQuotaWindows(samples, plan, recordedAt, source = 'session', ex
         status = 'sampling';
         projectedRemainAtReset = remPct;
         headline = '新周期采样中 · 余量充裕';
-        advice = `安全上限 ${safeRate}${unitLabel}`;
+        advice = `建议用量 ${safeRate}${unitLabel}`;
       } else if (burnRate <= 0.1) {
         status = 'abundant';
         projectedRemainAtReset = remPct;
         headline = `重置时预计余 ${Math.round(remPct)}%`;
-        advice = `余量极充裕 · 安全上限 ${safeRate}${unitLabel}`;
+        advice = `余量极充裕 · 建议用量 ${safeRate}${unitLabel}`;
       } else {
         const projectedUseLeft = burnRate * realRemUnits;
         const applySustainable = () => {
@@ -261,8 +261,8 @@ function normalizeQuotaWindows(samples, plan, recordedAt, source = 'session', ex
           status = projectedRemainAtReset >= 25 ? 'abundant' : (projectedRemainAtReset >= 8 ? 'steady' : 'tight');
           headline = `重置时预计余 ${Math.round(projectedRemainAtReset)}%`;
           advice = projectedRemainAtReset >= 25
-            ? `可放心提速 · 安全上限 ${safeRate}${unitLabel}`
-            : `保持当前节奏 · 安全上限 ${safeRate}${unitLabel}`;
+            ? `可放心提速 · 建议用量 ${safeRate}${unitLabel}`
+            : `保持当前节奏 · 建议用量 ${safeRate}${unitLabel}`;
         };
         if (projectedUseLeft <= remPct) {
           applySustainable();
@@ -637,6 +637,81 @@ function mergeQuotaSnapshots(officialRaw, sessionRaw, nowMs = Date.now()) {
   return out;
 }
 
+// Only return known actions and short, non-sensitive source basenames. Never store
+// arguments, URLs, search terms, tool output or a copy of the command in telemetry.
+function describeToolStep(name, p = {}) {
+  if (/^(pytest|run_tests|test|jest|vitest)$/.test(name)) return '运行测试';
+  if (/^(lint|typecheck|check)$/.test(name)) return '检查代码';
+  if (/^(read_file|read_text_file|open_file)$/.test(name)) return '读取文件';
+  if (/^(list_dir|list_directory|list_files)$/.test(name)) return '查看目录';
+  if (/^(grep|grep_files|rg|search_code)$/.test(name)) return '搜索代码';
+  if (name === 'update_plan') return '更新计划';
+  if (name === 'list_agents') return '查看子任务';
+  if (name === 'interrupt_agent') return '暂停子任务';
+  if (name === 'list_agent_models') return '查看可用模型';
+  if (name === 'curr_time') return '查看时间';
+  if (/^(list_mcp_resources|list_mcp_resource_templates)$/.test(name)) return '查看可用资源';
+  if (name === 'read_mcp_resource') return '读取资源';
+  if (/^mcp__node_repl__js$/.test(name)) return '运行 JavaScript';
+  if (/^(imagegen|generate_image)$/.test(name)) return '生成图片';
+  if (/^mcp__/.test(name)) return '调用扩展';
+  if (name === 'sleep') return '定时等待';
+  if (/^(ask_user|request_user_input(_async)?|ask_question)$/.test(name)) return '向你提问';
+  if (name === 'send_message_to_user_async') return '发送进度提醒';
+  if (/^(wait|write_stdin|wait_agent)$/.test(name)) return '等待执行结果';
+  if (/^(spawn_agent|send_message|followup_task)$/.test(name)) return '协调子任务';
+  if (/^(web_search|web_search_preview)$/.test(name)) return '搜索网页';
+  if (!/^(exec|exec_command|shell|run_shell|shell_command|apply_patch|view_image|command_execution)$/.test(name)) return '';
+  let args = p.arguments;
+  if (typeof args === 'string' && args.length <= 65536) {
+    try { args = JSON.parse(args); } catch { args = null; }
+  }
+  const raw = p.input ?? args?.cmd ?? args?.command ?? p.command ?? '';
+  const text = (Array.isArray(raw) ? raw.slice(-16).join(' ') : String(raw)).slice(0, 8192);
+  const target = (action, value) => {
+    const file = path.win32.basename(value || '');
+    if (!/^[\w\u4e00-\u9fff][\w.\u4e00-\u9fff-]{0,53}\.(?:[cm]?[jt]sx?|py|ps1|sh|css|html|md|rs|go|java|cpp|cs|vue|svelte|json|toml|ya?ml)$/i.test(file)
+      || /secret|password|passwd|credential|token|private|auth|api.?key|session|^[\da-f-]{20}/i.test(file)) return action;
+    return action + ' · ' + file;
+  };
+  const patch = text.match(/^\*\*\* (Update|Add|Delete) File: ([^\r\n]+)/m);
+  if (patch || name === 'apply_patch' || /\btools\.apply_patch\(/.test(text)) {
+    const action = patch?.[1] === 'Add' ? '新增文件' : patch?.[1] === 'Delete' ? '删除文件' : '修改文件';
+    return target(action, patch?.[2] || Object.keys(p.changes || {})[0]);
+  }
+  if (name === 'view_image' || /\btools\.view_image\(/.test(text)) return '查看图片';
+  if (/\btools\.web__run\(/.test(text)) return '查阅网页';
+  if (/\btools\.write_stdin\(/.test(text) && !/\btools\.exec_command\(/.test(text)) return '等待执行结果';
+  const test = text.match(/\b(?:node|python3?|pytest)\s+(?:-[\w-]+\s+)*["']?((?:\.?[\\/]+)?tests?[\\/]+[\w./\\-]+)/i);
+  if (test) return target('运行测试', test[1]);
+  if (/\b(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|node --test|cargo test)\b/i.test(text)) return '运行测试';
+  if (/\b(?:node\s+build\.[cm]?js|(?:npm|pnpm|yarn)\s+(?:run\s+)?build|cargo build)\b/i.test(text)) return '构建项目';
+  if (/\bgit\s+diff\b/i.test(text)) return '检查代码差异';
+  if (/\bgit\s+status\b/i.test(text)) return '查看工作区状态';
+  if (/\bgit\s+log\b/i.test(text)) return '查看提交记录';
+  const read = text.match(/\b(?:Get-Content|cat|type|head|tail|readFileSync|readFile)\b[\s(]+(?:-[-\w]+\s+(?:utf8\s+)?)*["']?([^\s"'|;,()]+)/i);
+  if (read) return target('读取文件', read[1]);
+  const search = text.match(/\b(?:rg|grep|Select-String)\s+([^;|\r\n]{1,512})/i);
+  if (search) {
+    // Require a separate search pattern and path, never use a lone query as a filename.
+    const parts = search[1].match(/"[^"]*"|'[^']*'|[^\s"'()`{}]+/g)?.filter(x => !x.startsWith('-')) || [];
+    return target('搜索代码', parts.length > 1 ? parts.at(-1).replace(/^["']|["']$/g, '') : '');
+  }
+  if (/\b(?:Get-ChildItem|ls|dir)\s/i.test(text)) return '查看目录';
+  if (/\b(?:Get-Process|Get-CimInstance)\b/i.test(text)) return '检查运行进程';
+  if (/\bGet-FileHash\b/i.test(text)) return '校验文件';
+  if (/\bnode\s+--check\b/.test(text)) return '检查脚本语法';
+  if (/\bpython3?\b/i.test(text)) return '运行 Python 脚本';
+  if (/\bnode\b/i.test(text)) return '运行 Node.js 脚本';
+  return name === 'exec' ? '执行脚本' : '执行终端命令';
+}
+
+function toolLabel(name, kind, payload) {
+  return describeToolStep(name, payload) || (kind === 'FileChange' ? '修改文件'
+    : kind === 'ImageView' ? '查看图片' : kind === 'Extension' || /^mcp__/.test(name) ? '调用扩展'
+    : /confirm/.test(name) ? '请求确认' : '调用其他工具');
+}
+
 class SessionFileParser {
   constructor(filename) {
     this.filename = filename;
@@ -711,6 +786,7 @@ class SessionFileParser {
     this.turnTools = [];
     this.waitingForInput = false;
     this.lastErrorAt = 0;
+    this.turnFailed = false;
     this.completedAt = 0;
   }
 
@@ -915,8 +991,7 @@ class SessionFileParser {
         const callId = String(p.call_id || p.id || Math.random());
         const name = typeof p.name === 'string' ? p.name.slice(0, 64) : 'tool';
         const kind = /image|view/i.test(name) ? 'ImageView' : /patch|edit|write/i.test(name) ? 'FileChange' : 'CommandExecution';
-        this.runningTools.set(callId, { name, kind, startedAt: Number.isFinite(ts) ? ts : Date.now() });
-        this.recordTurnStepStart(callId, name, kind);
+        this.recordTurnStepStart(callId, name, kind, p, ts);
         if (/ask_user|request_user_input|ask_question|confirm/i.test(name)) this.waitingForInput = true;
         this.lastToolName = name;
         this.lastToolKind = kind;
@@ -930,7 +1005,7 @@ class SessionFileParser {
           const dur = Number.isFinite(ts) && started.startedAt ? Math.max(0, ts - started.startedAt) : null;
           const outStr = typeof p.output === 'string' ? p.output.slice(0, 120) : '';
           const isErr = Boolean(p.is_error || p.error || /^error\b|failed|exit code [1-9]/i.test(outStr));
-          this.recordToolCall(started.name, started.kind, row.timestamp, dur, !isErr);
+          this.recordToolCall(started.name, started.kind, row.timestamp, dur, !isErr, started.label);
           this.recordTurnStepEnd(cid, dur, !isErr, ts);
           if (/ask_user|request_user_input|ask_question|confirm/i.test(started.name)) this.waitingForInput = false;
         }
@@ -947,6 +1022,8 @@ class SessionFileParser {
     }
     if (row.type === 'event_msg') {
       if (p.type === 'task_started') {
+        this.turnFailed = false;
+        this.completedAt = 0;
         this.turnSeq += 1;
         this.pendingLegacySteps = this.pendingLegacySteps.filter(it => Boolean(it && it.responseId));
         for (const it of this.pendingLegacySteps) {
@@ -978,6 +1055,7 @@ class SessionFileParser {
           cacheSavedUsd: 0
         };
       } else if (p.type === 'task_complete') {
+        this.turnFailed = false;
         this.activeTurn = false;
         this.waitingForInput = false;
         this.runningTools.clear();
@@ -985,7 +1063,10 @@ class SessionFileParser {
         if (Number.isFinite(ts)) this.completedAt = ts;
         this.finalizeTurnAgg(Number.isFinite(ts) ? ts : Date.now());
         this.activePhase = Number.isFinite(ts) && Date.now() - ts < 6000 ? 'completed' : 'idle';
-      } else if (p.type === 'turn_aborted') {
+      } else if (['turn_aborted', 'turn_failed', 'task_failed'].includes(p.type) ||
+                 (p.type === 'error' && p.will_retry === false)) {
+        this.turnFailed = p.type !== 'turn_aborted' || Boolean(p.error) || /^(error|failed|timeout|interrupted)$/i.test(p.reason || '');
+        this.completedAt = 0;
         this.activeTurn = false;
         this.waitingForInput = false;
         this.runningTools.clear();
@@ -995,8 +1076,7 @@ class SessionFileParser {
         const id = String(p.call_id || p.id || p.type);
         const kind = p.type === 'patch_apply_begin' ? 'FileChange' : p.type === 'mcp_tool_call_begin' ? 'Extension' : 'CommandExecution';
         const name = typeof p.tool_name === 'string' ? p.tool_name : (p.type === 'patch_apply_begin' ? 'apply_patch' : p.type === 'mcp_tool_call_begin' ? 'mcp_tool' : 'shell');
-        this.runningTools.set(id, { name, kind, startedAt: Number.isFinite(ts) ? ts : Date.now() });
-        this.recordTurnStepStart(id, name, kind);
+        this.recordTurnStepStart(id, name, kind, p, ts);
         if (/ask_user|request_user_input|ask_question|confirm/i.test(name)) this.waitingForInput = true;
         this.lastToolKind = kind;
         this.lastToolName = name;
@@ -1009,7 +1089,7 @@ class SessionFileParser {
         if (started) {
           const dur = Number.isFinite(ts) && started.startedAt ? Math.max(0, ts - started.startedAt) : null;
           const ok = !(Number.isInteger(p.exit_code) && p.exit_code !== 0) && !p.error && p.success !== false;
-          this.recordToolCall(started.name, started.kind, row.timestamp, dur, ok);
+          this.recordToolCall(started.name, started.kind, row.timestamp, dur, ok, started.label);
           this.recordTurnStepEnd(cid, dur, ok, ts);
           if (/ask_user|request_user_input|ask_question|confirm/i.test(started.name)) this.waitingForInput = false;
         }
@@ -1174,14 +1254,10 @@ class SessionFileParser {
     }
   }
 
-  recordTurnStepStart(id, name, kind) {
+  recordTurnStepStart(id, name, kind, payload = {}, ts) {
     const clean = String(name || 'tool').slice(0, 48);
-    const label = /ask_user|request_user_input|ask_question|confirm/i.test(clean)
-      ? `等待操作确认：${clean}`
-      : kind === 'FileChange' ? `修改文件 · ${clean}`
-      : kind === 'ImageView' ? `视觉核验 · ${clean}`
-      : kind === 'Extension' ? `调用扩展 · ${clean}`
-      : `运行命令 · ${clean}`;
+    const label = toolLabel(clean, kind, payload);
+    this.runningTools.set(id, { name, kind, label, startedAt: Number.isFinite(ts) ? ts : Date.now() });
     this.turnTools.push({ id, name: clean, kind, label, status: 'active', durationMs: null });
     if (this.turnTools.length > 16) this.turnTools.shift();
   }
@@ -1195,9 +1271,10 @@ class SessionFileParser {
     if (!ok) this.lastErrorAt = Number.isFinite(ts) ? ts : Date.now();
   }
 
-  recordToolCall(name, kind, timestamp, durationMs, ok = true) {
+  recordToolCall(name, kind, timestamp, durationMs, ok = true, label = toolLabel(name, kind)) {
     this.toolHistory.push({
       name: String(name || 'tool').slice(0, 64),
+      label,
       kind: kind || 'CommandExecution',
       timestamp: typeof timestamp === 'string' ? timestamp : null,
       durationMs: Number.isFinite(durationMs) ? Math.round(durationMs) : null,
@@ -1530,6 +1607,7 @@ class SessionFileParser {
       turnTools: this.turnTools,
       waitingForInput: this.waitingForInput,
       lastErrorAt: this.lastErrorAt,
+      turnFailed: this.turnFailed,
       completedAt: this.completedAt
     };
   }
@@ -1619,7 +1697,8 @@ class SessionFileParser {
       this.activeTurn = Boolean(rec.activeTurn);
       this.activePhase = String(rec.activePhase || 'idle');
       this.runningTools = runningTools;
-      this.toolHistory = Array.isArray(rec.toolHistory) ? rec.toolHistory : [];
+      this.toolHistory = (rec.toolHistory || []).map(t => typeof t.label === 'string' && t.label
+        ? t : { ...t, label: toolLabel(t.name, t.kind) });
       this.lastToolKind = rec.lastToolKind || null;
       this.lastToolName = rec.lastToolName || null;
       this.quota = rec.quota || null;
@@ -1672,6 +1751,7 @@ class SessionFileParser {
       this.turnTools = Array.isArray(rec.turnTools) ? rec.turnTools : [];
       this.waitingForInput = Boolean(rec.waitingForInput);
       this.lastErrorAt = Number(rec.lastErrorAt || 0);
+      this.turnFailed = rec.turnFailed === true;
       this.completedAt = Number(rec.completedAt || 0);
       return true;
     } catch {
@@ -1941,10 +2021,13 @@ function parsePorcelainZ(st) {
     const isRenameOrCopy = code[0] === 'R' || code[1] === 'R' || code[0] === 'C' || code[1] === 'C';
     if (isRenameOrCopy && i + 1 < tokens.length) i += 1;
     if (!rel) continue;
-    const status = code === '??' ? '?'
+    const status = /^(DD|AU|UD|UA|DU|AA|UU)$/.test(code) ? 'U'
+      : code === '??' ? '?'
+      : code.includes('C') ? 'C'
+      : code.includes('R') ? 'R'
       : code.includes('A') ? 'A'
       : code.includes('D') ? 'D'
-      : isRenameOrCopy ? 'R'
+      : code.includes('T') ? 'T'
       : 'M';
     files.push({ status, path: rel });
   }
@@ -2847,7 +2930,10 @@ class CodexDataEngine extends EventEmitter {
     if (parser) return parser;
     parser = new SessionFileParser(filePath);
     const cached = this._cacheMap.get(filePath);
-    if (cached) {
+    // Recover detailed labels once for recent logs without rescanning the entire archive.
+    const needsLabels = cached?.updatedAt > Date.now() - 86400000 &&
+      Array.isArray(cached.toolHistory) && cached.toolHistory.some(t => !t?.label);
+    if (cached && !needsLabels) {
       let ok = false;
       try { ok = parser.hydrateCache(cached); } catch { ok = false; }
       if (ok) {
@@ -3071,6 +3157,10 @@ class CodexDataEngine extends EventEmitter {
     allParsers.sort((a, b) => (b.updatedAt || b.mtimeMs) - (a.updatedAt || a.mtimeMs));
     const STATUS_PRIO = { running: 4, waiting: 3, error: 2, completed: 1, idle: 0 };
     const nowMs = Date.now();
+    // No new log entry is guaranteed after task_complete. Expire the transient
+    // phase when reading snapshots, leaving history and sidebar status intact.
+    const phaseOf = p => p?.activePhase === 'completed' && nowMs - p.completedAt >= 6000
+      ? 'idle' : (p?.activePhase || 'idle');
     const isWaitingEffective = p => {
       if (!p || !p.waitingForInput) return false;
       const lastActAt = p.updatedAt || p.mtimeMs || 0;
@@ -3082,7 +3172,8 @@ class CodexDataEngine extends EventEmitter {
       const staleRun = lastActAt > 0 && (nowMs - lastActAt > 20 * 60 * 1000);
       if (isWaitingEffective(p)) return 'waiting';
       if (p.activeTurn && !staleRun && ['thinking', 'tool', 'generating'].includes(p.activePhase)) return 'running';
-      if (p.lastErrorAt && nowMs - p.lastErrorAt < 600000 && (!p.completedAt || p.lastErrorAt >= p.completedAt)) return 'error';
+      // A failed tool call can be retried. Only a failed turn needs attention.
+      if (p.turnFailed) return 'error';
       if (p.completedAt && nowMs - p.completedAt < 600000) return 'completed';
       return 'idle';
     };
@@ -3220,7 +3311,7 @@ class CodexDataEngine extends EventEmitter {
         .slice()
         .sort((a, b) => Date.parse(b.timestamp || 0) - Date.parse(a.timestamp || 0))
         .slice(0, 4)
-        .map(t => ({ name: t.name, kind: t.kind, durationMs: t.durationMs, ok: t.ok }));
+        .map(t => ({ name: t.name, label: t.label, kind: t.kind, durationMs: t.durationMs, ok: t.ok }));
       g.contextPercent = Math.min(100, Math.round((ctxUsed / ctxWin) * 1000) / 10);
       g.folderName = g.primary.folderName || g.parsers.find(x => x.folderName)?.folderName || '';
       g.cwd = g.primary.cwd || g.parsers.find(x => x.cwd)?.cwd || '';
@@ -3729,15 +3820,30 @@ class CodexDataEngine extends EventEmitter {
 
     // Aggregate Tool Call Ledger
     const toolBuckets = new Map();
+    const actionBuckets = new Map();
+    function addCall(buckets, name, tc) {
+      let tb = buckets.get(name);
+      if (!tb) {
+        tb = { name, kind: tc.kind, count: 0, errors: 0, totalMs: 0, timedCount: 0 };
+        buckets.set(name, tb);
+      }
+      tb.count++;
+      if (!tc.ok) tb.errors++;
+      if (Number.isFinite(tc.durationMs)) { tb.totalMs += tc.durationMs; tb.timedCount++; }
+      return tb;
+    }
     let errorToolCalls = 0;
     for (const tc of allToolEvents) {
       if (!tc.ok) errorToolCalls += 1;
-      const tb = toolBuckets.get(tc.name) || { name: tc.name, kind: tc.kind, count: 0, errors: 0, totalMs: 0, timedCount: 0 };
-      tb.count += 1;
-      if (!tc.ok) tb.errors += 1;
-      if (Number.isFinite(tc.durationMs)) { tb.totalMs += tc.durationMs; tb.timedCount += 1; }
-      toolBuckets.set(tc.name, tb);
+      addCall(toolBuckets, tc.name, tc);
+      const action = (tc.label || toolLabel(tc.name, tc.kind)).split(' · ', 1)[0];
+      const bucket = addCall(actionBuckets, action, tc);
+      (bucket.names ??= new Set()).add(tc.name);
     }
+    const toolsByAction = [...actionBuckets.values()]
+      .sort((a, b) => b.count - a.count)
+      .map(t => ({ name: t.name, names: [...t.names].slice(0, 6), count: t.count, errors: t.errors,
+        avgMs: t.timedCount ? Math.round(t.totalMs / t.timedCount) : null }));
     const toolsByName = [...toolBuckets.values()]
       .sort((a, b) => b.count - a.count)
       .slice(0, 24)
@@ -3775,6 +3881,12 @@ class CodexDataEngine extends EventEmitter {
         avgMs: t.avgMs
       }));
 
+    // lastToolName can outlive a call or refer to a parallel call that finished first.
+    const liveToolLabel = parser => {
+      if (!parser?.activeTurn || !parser.runningTools?.size) return '';
+      const t = [...parser.runningTools.values()].at(-1);
+      return t.label || toolLabel(t.name, t.kind);
+    };
     const serializeSubagentItem = sg => ({
       threadId: sg.threadId,
       parentThreadId: sg.parentThreadId,
@@ -3785,8 +3897,9 @@ class CodexDataEngine extends EventEmitter {
       depth: sg.depth || 1,
       model: sg.model || sg.primary.model || 'Codex',
       status: sg.status,
-      activePhase: sg.primary.activePhase || 'idle',
+      activePhase: phaseOf(sg.primary),
       activeToolName: sg.primary.activeTurn ? (sg.primary.lastToolName || '') : '',
+      activeToolLabel: liveToolLabel(sg.primary),
       waitingForInput: sg.status === 'waiting',
       contextPercent: sg.contextPercent,
       contextUsed: sg.primary.contextUsed || 0,
@@ -3852,8 +3965,10 @@ class CodexDataEngine extends EventEmitter {
         activeSubagentCount: activeSubCount,
         subagents: kids.slice(0, 20).map(serializeSubagentItem),
         status: effStatus,
-        activePhase: g.primary.activePhase || 'idle',
+        completedAt: g.primary.completedAt || 0,
+        activePhase: phaseOf(g.primary),
         activeToolName: g.primary.activeTurn ? (g.primary.lastToolName || '') : (liveKid?.primary?.lastToolName || ''),
+        activeToolLabel: liveToolLabel(g.primary) || liveToolLabel(liveKid?.primary),
         activeTurnStartedAt: g.primary.activeTurn ? (g.primary.turnStartAt || g.startedAt || null) : (liveKid?.primary?.turnStartAt || liveKid?.startedAt || null),
         waitingForInput: effWaiting,
         hasError: effStatus === 'error'
@@ -3952,6 +4067,7 @@ class CodexDataEngine extends EventEmitter {
         status: it.status,
         activePhase: it.activePhase || 'idle',
         activeToolName: it.activeToolName || '',
+        activeToolLabel: it.activeToolLabel || '',
         waitingForInput: Boolean(it.waitingForInput),
         activeSubagentCount: it.activeSubagentCount || 0,
         activeTurnStartedAt: it.activeTurnStartedAt || null,
@@ -4070,7 +4186,7 @@ class CodexDataEngine extends EventEmitter {
           cacheHitRate: sCacheRate,
           speed: sSpeed,
           speedStatus: speedStatus(sSpeed),
-          activePhase: sp.activePhase || 'idle',
+          activePhase: phaseOf(sp),
           activeTurn: Boolean(sp.activeTurn),
           waitingForInput: Boolean(sp.activeTurn && sp.waitingForInput),
           errorCount: sg.errorCalls || 0,
@@ -4125,12 +4241,13 @@ class CodexDataEngine extends EventEmitter {
         compactions: blankUiSession ? 0 : (activeGroup?.compactions || 0),
         activeTurn: blankUiSession ? false : Boolean(active?.activeTurn),
         activeTurnStartedAt: blankUiSession ? null : (active?.turnStartAt || null),
-        activePhase: blankUiSession ? 'idle' : (active?.activePhase || 'idle'),
+        activePhase: blankUiSession ? 'idle' : phaseOf(active),
         waitingForInput: blankUiSession ? false : activeWaiting,
         turnSteps: blankUiSession ? { items: [], doneCount: 0, totalCount: 0, progressPercent: 0, waitingForInput: false } : turnSteps,
         runningToolsCount: blankUiSession ? 0 : (active?.runningTools?.size || 0),
         toolKind: blankUiSession ? null : (active?.lastToolKind || null),
         activeToolName: blankUiSession ? null : (active?.lastToolName || null),
+        activeToolLabel: blankUiSession ? '' : liveToolLabel(active),
         contextUsed: blankUiSession ? 0 : ctxUsed,
         contextWindow: blankUiSession ? 258400 : ctxWin,
         contextPercent: blankUiSession ? 0 : ctxPct,
@@ -4187,6 +4304,7 @@ class CodexDataEngine extends EventEmitter {
         totalCalls: allToolEvents.length,
         errorCalls: errorToolCalls,
         byName: toolsByName,
+        byAction: toolsByAction,
         recent: recentTools,
         hotspots: {
           errors: errorHotspots,

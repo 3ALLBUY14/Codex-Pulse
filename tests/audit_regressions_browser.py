@@ -251,7 +251,20 @@ def run(page, snapshot):
       await audit.dropFile('[data-wall-drop-slot="6"]','six.png');
     }""")
     expect(loc('[data-wall-slot-del]')).to_have_count(6)
+    expect(loc('[data-wall-slot-pick]')).to_have_count(7)
     page.evaluate("audit.dropFile('[data-darkroom-wall]', 'seventh.png')")
+    expect(loc('[data-wall-slot-pick="7"]')).to_have_attribute('title', 'seventh.png')
+    expect(loc('[data-wall-slot-pick]')).to_have_count(8)
+    page.evaluate("""async()=>{
+      const store=window.__CodexPulseSurface.WallStore,saved=await store.loadSlot(6);
+      for(let n=9;n<21;n++)await store.saveSlot(n,saved.blob,saved.thumb);
+      await audit.dropFile('[data-darkroom-wall]','eight.png');
+    }""")
+    expect(loc('[data-wall-slot-del]')).to_have_count(20)
+    expect(loc('[data-wall-slot-pick]')).to_have_count(21)
+    page.evaluate("audit.dropFile('[data-darkroom-wall]', 'last.png')")
+    expect(loc('[data-wall-slot-del]')).to_have_count(21)
+    page.evaluate("audit.dropFile('[data-darkroom-wall]', 'overflow.png')")
     expect(loc('[data-darkroom-wall] .pm-notice')).to_contain_text('槽位已满')
     assert page.evaluate('audit.api.getWallpaperSlots()[5].name') == 'six.png'
     page.evaluate("""()=>{const store=window.__CodexPulseSurface.WallStore;
@@ -259,7 +272,7 @@ def run(page, snapshot):
     try:
         loc('[data-wall-slot-del="6"]').click()
         expect(loc('[data-darkroom-wall] .pm-notice')).to_contain_text('删除失败')
-        expect(loc('[data-wall-slot-del]')).to_have_count(6)
+        expect(loc('[data-wall-slot-del]')).to_have_count(21)
         assert not page.evaluate("audit.commands.some(x => x.type==='deleteWallpaperSlot')")
     finally:
         page.evaluate('()=>{ window.__CodexPulseSurface.WallStore.deleteSlot=audit.savedDel }')

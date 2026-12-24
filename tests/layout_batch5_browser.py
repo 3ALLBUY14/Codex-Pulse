@@ -14,13 +14,13 @@ def run(page, snapshot):
     }""")
 
     # 1. P1-26 Multi-viewport true-rect avoidance + native Send button unobstructed + manual preference preserved
-    # Note: on MOCK_CODEX_DOM, ComposerSurface (736px + 32px content-box padding = 768px) leaves 280px at 1620px (< dock+rail),
-    # while 1800px / 1860px leave 370px / 400px (full dock + rail separation).
+    # The dock can shrink to 220px. At a 299px gap it also fits the navigation rail.
     for vw, vh, expect_dock_open in [
         (1440, 900, False),
         (1480, 940, False),
-        (1560, 860, False),
-        (1620, 900, False),
+        (1560, 860, True),
+        (1620, 900, True),
+        (1662, 918, True),
         (1480, 520, False),
         (1800, 900, True),
         (1860, 940, True),
@@ -49,13 +49,17 @@ def run(page, snapshot):
           const hitEl = document.elementFromPoint(Math.round(sR.left + sR.width / 2), Math.round(sR.top + sR.height / 2));
           const sendClickable = Boolean(hitEl && (hitEl === sendBtn || sendBtn.contains(hitEl)));
           return {
-            vw, vh, expectDock, dockOpen, railVis, sendClickable,
+            vw, vh, expectDock, dockOpen, railVis, sendClickable, dockWidth: dR?.width,
             dockHitsChat: ov(dR, cR), dockHitsComp: ov(dR, pR), dockHitsSend: ov(dR, sR),
             tabHitsSend: ov(tR, sR),
             railHitsChat: ov(rR, cR), railHitsDock: ov(rR, dR)
           };
         }""", {'vw': vw, 'vh': vh, 'expectDock': expect_dock_open})
         assert res['dockOpen'] is expect_dock_open, res
+        if vw == 1662:
+            assert res['railVis'] and 220 <= res['dockWidth'] < 244, res
+        if vw == 1800:
+            assert res['dockWidth'] == 244, res
         assert not res['dockHitsChat'] and not res['dockHitsComp'] and not res['dockHitsSend'] and not res['tabHitsSend'], res
         assert not res['railHitsChat'] and not res['railHitsDock'] and res['sendClickable'], res
 
@@ -80,6 +84,24 @@ def run(page, snapshot):
       return { stayedCollapsed, restoredOnClick };
     }""")
     assert manual_pref['stayedCollapsed'] and manual_pref['restoredOnClick'], manual_pref
+    page.set_viewport_size({'width': 1662, 'height': 918})
+    page.wait_for_timeout(180)
+    page.mouse.click(550, 320)
+    assert page.evaluate('() => __codexPulseApi.getState().rightDockVisible')
+    fits = page.evaluate("""snap => {
+      const label = '运行测试 · layout_batch5_browser_with_a_long_name.py';
+      const task = {threadId:'bg', title:'后台任务'.repeat(30), status:'running', activeTurnStartedAt:Date.now()};
+      __codexPulseUpdate({...snap, backgroundTasks:{items:[task], liveCount:1},
+        session:{...snap.session, activePhase:'tool', activeTurn:true,
+          turnSteps:{items:[{status:'active',label}],doneCount:0,totalCount:1,progressPercent:30}}});
+      const dock = document.getElementById('codex-pulse-root').shadowRoot.getElementById('pulse-right-dock');
+      const row = dock.querySelector('.prd-srow span:last-child');
+      const ok = dock.scrollWidth <= dock.clientWidth + 1 && dock.querySelector('.prd-bg-row')?.offsetWidth > 0
+        && row?.title === label && row.offsetWidth > 0 && dock.querySelector('[data-prd-phase]').textContent === '运行测试';
+      __codexPulseUpdate(snap);
+      return ok;
+    }""", snapshot)
+    assert fits, 'Long background titles and tool labels must fit the compact dock'
     print('PASS P1-26 Multi-Viewport Rect Avoidance (1440..1860), Native Send Hit-Test & Manual Collapse Pref')
 
     # 2. P1-27 Native upper/lower-half listbox, menu, dialog, Radix, Floating & side-chat avoidance (dock AND rail)
@@ -293,6 +315,44 @@ def run(page, snapshot):
     assert '正在流式生成最终汇总' in tr_580['curInline'] and tr_580['collapsedBottom'] <= 580, tr_580
     assert tr_580['expandedBottom'] <= 580 and tr_580['manualLastVisible'], tr_580
     print('PASS P1-30 Short-Viewport Execution Rail Scroll Preservation & Auto-Collapse:', scroll_res, tr_580)
+
+    # A repeated completion never extends the timer. History and idle sessions must stay clear.
+    page.evaluate("""async snap => {
+      const send = (phase, threadId = snap.session.threadId) => {
+        const active = phase === 'tool';
+        const step = {label:'搜索代码 · optics-vial.js',status:active ? 'active' : 'done'};
+        __codexPulseUpdate({...snap, session:{...snap.session, threadId, activePhase:phase,
+          activeTurn:active, turnSteps:{items:[step], doneCount:+!active, totalCount:1, progressPercent:80}}});
+      };
+      const check = (want, why) => {
+        const el = document.getElementById('pulse-turn-progress');
+        if (!!(el && !el.hidden && el.offsetHeight) !== want ||
+            !!document.querySelector('[data-pulse-has-turn-card]') !== want) throw Error(why);
+      };
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      send('tool');
+      check(true, 'live');
+      send('completed');
+      await sleep(1900);
+      check(true, 'completion grace');
+      send('completed');
+      await sleep(1350);
+      check(false, 'three seconds, no further telemetry');
+      send('completed');
+      check(false, 'repeated snapshot');
+      send('tool');
+      send('completed');
+      send('completed', 'other-thread');
+      check(false, 'history');
+      send('tool');
+      send('completed');
+      send('tool');
+      await sleep(3150);
+      check(true, 'new turn');
+      send('idle');
+      check(false, 'idle');
+    }""", snapshot)
+    print('PASS Execution rail completion timeout, replay, thread switch and cancellation')
 
     # 6. P1-25 Virtualized list strict ID/data-turn-index matching, conflict prohibition, offscreen activeTurn & recycled-node refresh
     page.set_viewport_size({'width': 1800, 'height': 900})

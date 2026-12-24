@@ -1207,19 +1207,19 @@
     let depleteAt = null;
     let depleteClock = null;
     let headline = `重置时预计余 ${Math.round(remPct)}%`;
-    let advice = `余量极充裕 · 安全上限 ${safeRate}${unitLabel}`;
+    let advice = `余量极充裕 · 建议用量 ${safeRate}${unitLabel}`;
     if (isSampling) {
       status = 'sampling';
       projectedRemainAtReset = remPct;
       headline = '新周期采样中 · 余量充裕';
-      advice = `安全上限 ${safeRate}${unitLabel}`;
+      advice = `建议用量 ${safeRate}${unitLabel}`;
     } else if (burnRate > 0.1) {
       const projUse = burnRate * realRemUnits;
       const applyOk = () => {
         projectedRemainAtReset = Math.max(0, Math.round((remPct - projUse) * 10) / 10);
         status = projectedRemainAtReset >= 25 ? 'abundant' : (projectedRemainAtReset >= 8 ? 'steady' : 'tight');
         headline = `重置时预计余 ${Math.round(projectedRemainAtReset)}%`;
-        advice = projectedRemainAtReset >= 25 ? `可放心提速 · 安全上限 ${safeRate}${unitLabel}` : `保持当前节奏 · 安全上限 ${safeRate}${unitLabel}`;
+        advice = projectedRemainAtReset >= 25 ? `可放心提速 · 建议用量 ${safeRate}${unitLabel}` : `保持当前节奏 · 建议用量 ${safeRate}${unitLabel}`;
       };
       if (projUse <= remPct) {
         applyOk();
@@ -1333,7 +1333,6 @@
       this._lastBgUrgent = 0;
       this._dockResetOpen = false;
       this._dockAutoCollapsed = false;
-      this._dockRightOccupied = false;
       this._dockTempPeek = false;
       this._dockModalHidden = false;
       this.rightDock = true;
@@ -1347,6 +1346,7 @@
       this._ptpLastSig = '';
       this._lastDockHeight = 0;
       this.turnCardEl = null;
+      this._turnDoneTimer = 0;
       this._dockTickTimer = 0;
       this.telemetry = null;
       this.unit = 'm';
@@ -1582,11 +1582,11 @@
 
     barInnerMarkup(prefix = 'pio') {
       return `
-        <button type="button" data-pio="speed" data-mkey="speed" title="查看吞吐速度、成本节省与交互双曲线">
+        <button type="button" data-pio="speed" data-mkey="speed" title="每秒生成的 Token 数，点击查看速度和最近操作">
           <i class="pio-dot"></i><span data-slot="tps">— tok/s</span>
         </button>
         <span class="pio-sep" aria-hidden="true"></span>
-        <button type="button" data-pio="context" data-mkey="cache" title="输入前缀缓存命中率">
+        <button type="button" data-pio="context" data-mkey="cache" title="缓存命中率，即输入内容中被重复利用的比例">
           <span data-slot="cache">缓存 —</span>
         </button>
         <span class="pio-sep" aria-hidden="true"></span>
@@ -1594,7 +1594,7 @@
           <span data-slot="reset">重置 —</span>
         </button>
         <span class="pio-sep" aria-hidden="true"></span>
-        <button type="button" data-pio="context" data-mkey="context" data-ctx-tier="calm" title="查看精密液态上下文视窗与拆解">
+        <button type="button" data-pio="context" data-mkey="context" data-ctx-tier="calm" title="上下文已用比例，点击查看用量构成">
           <svg class="pio-svg" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
             <defs><clipPath id="${prefix}-ctx-clip"><circle cx="8" cy="8" r="5.4"/></clipPath></defs>
             <circle cx="8" cy="8" r="6.2" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.24" stroke-width="1"/>
@@ -1612,7 +1612,7 @@
           <span data-slot="ctx">0%</span><em class="pio-ctx-tag" data-slot="ctx-tag" hidden>压缩</em>
         </button>
         <span class="pio-sep" aria-hidden="true"></span>
-        <button type="button" data-pio="quota" data-mkey="quota" title="查看官方配额池与重置预测">
+        <button type="button" data-pio="quota" data-mkey="quota" title="查看官方额度与重置预测">
           <svg class="pio-svg" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
             <circle cx="8" cy="8" r="6.6" fill="currentColor" fill-opacity="0.055" stroke="currentColor" stroke-opacity="0.16" stroke-width="0.85"/>
             <circle cx="8" cy="8" r="5.3" fill="none" stroke="currentColor" stroke-opacity="0.14" stroke-width="1.45"/>
@@ -1839,7 +1839,7 @@
             <span class="prd-diff" data-prd-diff></span>
           </button>
           <button type="button" class="prd-row" data-prd-act="history">
-            <span class="prd-rl">${ic('search', 13)}<span>历史搜</span></span>
+            <span class="prd-rl">${ic('search', 13)}<span>搜历史</span></span>
             <span class="prd-kbd">Alt+F</span>
           </button>
           <div class="prd-row-split">
@@ -1862,7 +1862,7 @@
         </div>
         <div class="prd-sec prd-prog-sec">
           <div class="prd-prog-head">
-            <span class="prd-sublbl">任务进度 <em class="prd-scnt" data-prd-scnt hidden>0/0</em></span>
+            <span class="prd-sublbl" title="最近步骤的完成情况，不代表整个任务的进度">最近步骤 <em class="prd-scnt" data-prd-scnt hidden>0/0</em></span>
             <span class="prd-spct" data-prd-spct hidden>0%</span>
           </div>
           <div class="prd-orb-row" id="prd-orb-zone">
@@ -1893,7 +1893,7 @@
         </div>
         <div class="prd-sec prd-bg-sec" data-prd-bg-sec hidden>
           <button type="button" class="prd-subhead prd-bg-toggle" data-prd-act="toggle-bg" aria-expanded="false">
-            <span class="prd-sub-hl">${ic('layers', 12)}<span>后台并行</span><em class="prd-bg-pill" data-prd-bg-badge>0</em></span>
+            <span class="prd-sub-hl">${ic('layers', 12)}<span>后台会话</span><em class="prd-bg-pill" data-prd-bg-badge>0</em></span>
             <span class="prd-sh-r"><b class="prd-bg-alert" data-prd-bg-alert hidden></b>${ic('chevronDown', 12)}</span>
           </button>
           <div class="prd-bg-list" data-prd-bg-list hidden></div>
@@ -1904,7 +1904,7 @@
             <button type="button" class="prd-ic-btn" data-prd-act="refresh" title="刷新官方配额 (Alt+R)">${ic('refresh', 12)}</button>
           </div>
           <div class="prd-qgrid">
-            ${[['reset','q5','重置','quota'],['quota','qw','周','quota'],['context','ctx','CTX','ctx'],['cache','cache','缓存','speed']].map(([key,id,label,act]) => `
+            ${[['reset','q5','重置','quota'],['quota','qw','周','quota'],['context','ctx','上下文','ctx'],['cache','cache','缓存','speed']].map(([key,id,label,act]) => `
               <button type="button" class="prd-qbox" data-mkey="${key}" data-prd-act="pop-${act}">
                 <span class="prd-ql" data-prd-${id}lbl>${label}</span><b data-prd-${id}>—</b>
                 <i class="prd-qbar"><em data-prd-${id}bar style="width:0%"></em></i>
@@ -1972,14 +1972,10 @@
       tab.innerHTML = `<i class="prdt-dot" data-prdt-dot></i><span class="prdt-lbl">概览</span>`;
       tab.addEventListener('click', e => {
         e.stopPropagation();
-        if (this._dockRightOccupied || this._dockAutoCollapsed) {
-          // Temporary peek overlay over split-pane/narrow view: closes on outside click or Esc
-          this._dockTempPeek = true;
-        } else {
-          this.rightDockCollapsed = false;
-          this._dockTempPeek = false;
-          this.onRightDockCollapse?.(false);
-        }
+        // Remember expansion even if a split or a very narrow window requires an overlay for now.
+        this._dockTempPeek = this._dockAutoCollapsed;
+        this.rightDockCollapsed = false;
+        this.onRightDockCollapse?.(false);
         this.refreshRightDock();
       });
       this.shadow.appendChild(tab);
@@ -2187,7 +2183,18 @@
       const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
       const paneRect = this.detectThreadPaneRect();
       const hasRightSplit = Boolean(paneRect && (vw - paneRect.right) > 80);
-      const dW = (this.dockEl && !this.dockEl.hidden && this.dockEl.offsetWidth > 100) ? this.dockEl.offsetWidth : 244;
+      const cRect = this.detectTranscriptContentRect(compRect);
+      const sBtn = document.querySelector('[data-pulse-composer="true"] button[type="submit"],[data-pulse-composer="true"] button[aria-label="发送"],[data-pulse-composer="true"] button[aria-label="Send"],[data-pulse-composer="true"] button.bg-composer-primary');
+      const sR0 = sBtn?.getBoundingClientRect();
+      const sRect = sR0 && sR0.width > 4 && sR0.height > 4 ? sR0 : null;
+      const contentRight = Math.max(compRect?.right || 0, cRect?.right || 0, sRect?.right || 0);
+      const gap = Math.floor((paneRect?.right ?? vw) - contentRight);
+      // Mirror setRailRightOffset: 28px to the dock's left edge + rail + 4px text clearance.
+      // Size from the host, never the last rendered width. The rail yields first if only the dock fits.
+      const railOn = railInfo ? railInfo.active : cRect?.height > 60;
+      const reserve = railOn ? 32 + Math.max(30, railInfo?.width || 0) : 22;
+      const dW = clamp(gap - (gap >= 220 + reserve ? reserve : 22), 220, 244);
+      if (this.dockEl && this.dockEl.style.width !== dW + 'px') this.dockEl.style.width = dW + 'px';
       if (this.dockEl && !this.dockEl.hidden && this.dockEl.offsetHeight > 80) this._lastDockHeight = this.dockEl.offsetHeight;
       const dH = Math.min(Math.max(160, vh - 100), Math.max(this._lastDockHeight || 420, 340));
       const dB = Math.min(vh - 16, 84 + dH);
@@ -2195,22 +2202,8 @@
       const ov = this.detectRightHostOverlays({ left: dockRect.left - 12, right: vw, top: 24, bottom: vh - 4, width: Math.max(0, vw - dockRect.left + 12), height: Math.max(0, vh - 28) });
       const hasRightOverlay = ov.hit;
       this._dockOverlayHidden = hasRightOverlay;
-      const cRect = this.detectTranscriptContentRect(compRect);
-      const sBtn = document.querySelector('[data-pulse-composer="true"] button[type="submit"],[data-pulse-composer="true"] button[aria-label="发送"],[data-pulse-composer="true"] button[aria-label="Send"],[data-pulse-composer="true"] button.bg-composer-primary');
-      const sR0 = sBtn?.getBoundingClientRect();
-      const sRect = sR0 && sR0.width > 4 && sR0.height > 4 ? sR0 : null;
-      const paneRight = paneRect ? paneRect.right : vw;
-      const contentRight = Math.max(compRect?.right || 0, cRect?.right || 0, sRect?.right || 0);
-      const railOn = Boolean(railInfo ? railInfo.active : (cRect && cRect.height > 60));
-      const rW = railInfo?.width > 12 ? railInfo.width : 28;
-      const rH = railInfo?.height > 20 ? railInfo.height : 180;
-      const rRight = dW + 28;
-      const railR = { left: vw - rRight - rW, right: vw - rRight, top: Math.max(0, (vh - rH) / 2), bottom: Math.min(vh, (vh + rH) / 2), width: rW, height: rH };
-      const minGap = dW + 20 + (railOn ? 8 + rW : 0);
-      const hitHost = this._ov(dockRect, compRect, 8) || this._ov(dockRect, sRect, 8) || this._ov(dockRect, cRect, 6) || (railOn && this._ov(railR, cRect, 4));
-      const occupied = !compRect || hasRightSplit || hasRightOverlay || vh < 420 || (contentRight > 0 ? paneRight - contentRight : 0) < minGap || hitHost;
-      if (hasRightOverlay || (!occupied && this._dockRightOccupied)) this._dockTempPeek = false;
-      this._dockRightOccupied = occupied;
+      const occupied = !compRect || hasRightSplit || hasRightOverlay || vh < 420 || gap < dW + 22;
+      if (hasRightOverlay || !occupied) this._dockTempPeek = false;
       this._dockAutoCollapsed = occupied;
       const k = `${+this.rightDock}:${+this.rightDockCollapsed}:${+this._dockModalHidden}:${+this._dockOverlayHidden}:${+occupied}:${+this._dockTempPeek}`;
       if (this._lastDockLayoutKey !== k) { this._lastDockLayoutKey = k; this.refreshRightDock(); }
@@ -2313,10 +2306,22 @@
       const dot = this.dockEl.querySelector('[data-prd-dot]');
       if (dot) dot.dataset.phase = phase;
 
-      const diffEl = this.dockEl.querySelector('[data-prd-diff]');
+      const diffEl = this.dockEl.querySelector('.prd-diff');
       if (diffEl) {
-        if (failed) {
-          diffEl.innerHTML = `<span class="prd-meta">未能获取</span>`;
+        const unavailable = failed || (!gd && !g.ok && !stale && !gv.branchRaw && g.dirtyCount == null && !files.length);
+        const gitButton = diffEl.parentElement;
+        diffEl.hidden = unavailable;
+        if (!unavailable) gitButton.removeAttribute('title');
+        if (unavailable) {
+          diffEl.textContent = '';
+          // Keep the action available. Git errors may contain local paths or raw command output.
+          const error = String(gd?.error || g.error || '');
+          gitButton.title = !error && !gd && !g.cwd ? '当前会话暂无 Git 信息'
+            : !error && !gd ? '正在读取 Git 改动'
+            : /not[- ](?:a[- ])?git[- ]repo/i.test(error) ? '当前目录不是 Git 仓库'
+            : /ETIMEDOUT|timeout/i.test(error) ? '读取 Git 改动超时，点击重试'
+            : /EACCES|EPERM|permission denied/i.test(error) ? '没有权限读取 Git 改动'
+            : '暂时无法读取 Git 改动，点击查看详情';
         } else if (stale) {
           diffEl.innerHTML = (totalAdd || totalDel)
             ? `<span class="prd-meta">缓存</span><b class="prd-add">+${totalAdd}</b><em class="prd-del">-${totalDel}</em>`
@@ -2346,11 +2351,11 @@
           const nextFHtml = files.slice(0, 5).map(f => `
             <div class="prd-frow-wrap">
               <button type="button" class="prd-frow" data-prd-file="${esc(f.path)}" title="点击插入路径追问">
-                <span class="prd-fst" data-st="${esc(f.status || 'M')}">${esc(f.status || 'M')}</span>
+                <span class="prd-fst" data-st="${esc(f.status || 'M')}">${esc(gitStatus(f.status))}</span>
                 <span class="prd-fpath">${esc(f.path.split('/').pop())}</span>
                 ${(f.add || f.del) ? `<span class="prd-fnum">${f.add ? `<b>+${f.add}</b>` : ''}${f.del ? `<em>-${f.del}</em>` : ''}</span>` : ''}
               </button>
-              <button type="button" class="prd-fdiff" data-prd-diff="${esc(f.path)}" aria-label="站内预览 Diff" title="站内预览 Diff">${ic('eye', 11)}</button>
+              <button type="button" class="prd-fdiff" data-prd-diff="${esc(f.path)}" aria-label="预览文件改动" title="预览文件改动">${ic('eye', 11)}</button>
             </div>`).join('') + `
             <div class="prd-fbar">
               ${stale ? '' : `<button type="button" class="prd-fbar-btn is-pri" data-prd-act="review-git">${ic('search', 11)}<span>审阅改动</span></button>`}
@@ -2375,11 +2380,11 @@
         phaseEl.textContent = dispPhase === 'waiting'
           ? '等待操作确认'
           : dispPhase === 'tool'
-            ? `执行 ${String(s.activeToolName || '工具').slice(0, 12)}`
+            ? (s.turnSteps?.items?.findLast(x => x.status === 'active')?.label?.split(' · ')[0] || '正在执行')
             : dispPhase === 'generating'
               ? '正在生成回复'
               : dispPhase === 'thinking'
-                ? '深度推理规划'
+                ? '正在思考'
                 : dispPhase === 'completed'
                   ? '本轮已完成'
                   : '待命就绪';
@@ -2390,13 +2395,15 @@
         if (showRate) rateEl.textContent = `${Number(s.speed).toFixed(1)} t/s`;
       }
       if (subEl) {
+        const resting = dispPhase === 'idle' || dispPhase === 'completed';
         const detail = dispPhase === 'waiting'
-          ? String(s.activeToolName || '等待你的确认')
-          : isBusy
-            ? (s.contextHealth?.advice || `上下文 ${(s.contextPercent || 0).toFixed(0)}%`)
-            : (s.title ? String(s.title) : '随时响应下一轮');
-        subEl.title = detail;
-        subEl.textContent = isBusy || dispPhase === 'waiting' || detail.length <= 40 ? detail : detail.slice(0, 39) + '…';
+          ? activeAction(s) === '向你提问' ? '请回答对话中的问题' : '请在对话中确认操作'
+          : resting
+            ? (s.isNewChat ? '新对话' : g.folderName || s.folderName || '本地工作区')
+            : (s.contextHealth?.advice || `上下文 ${(s.contextPercent || 0).toFixed(0)}%`);
+        subEl.toggleAttribute('data-project', resting);
+        subEl.title = resting && !s.isNewChat && s.title ? String(s.title) : detail;
+        subEl.textContent = detail;
       }
       this.orbSpinner?.setState({ phase: dispPhase, speed: s.speed || 0, isLight: this.isLight,
         accent: this.chromaSync === false ? null : this.themeAccent });
@@ -2441,7 +2448,7 @@
                 : st.status === 'waiting'
                   ? `<span class="prds-wait"></span>`
                   : `<span class="prds-act"></span>`;
-            return `<div class="prd-srow" data-st="${esc(st.status)}">${sym}<span>${esc(st.label)}</span></div>`;
+            return `<div class="prd-srow" data-st="${esc(st.status)}">${sym}<span title="${esc(st.label)}">${esc(st.label)}</span></div>`;
           }).join('');
           if (stepsBox._lastHtml !== nextSHtml) { stepsBox._lastHtml = nextSHtml; stepsBox.innerHTML = nextSHtml; }
         }
@@ -2450,7 +2457,7 @@
       const toolsEl = this.dockEl.querySelector('[data-prd-tools]');
       if (toolsEl) {
         const tc = Number(this.telemetry?.tools?.totalCalls || 0);
-        toolsEl.textContent = errCount > 0 ? `工具调用 ${tc} · 异常 ${errCount}` : `工具调用 ${tc}`;
+        toolsEl.textContent = errCount > 0 ? `工具调用 ${tc} · 失败 ${errCount}` : `工具调用 ${tc}`;
       }
       this.refreshRightDockLiveTimers();
 
@@ -2494,10 +2501,10 @@
             const topItems = (sa.items || []).slice(0, 4);
             const nextSubHtml = topItems.map(it => {
               const st = it.status || 'idle';
-              const subMetaHtml = (st === 'running' && it.activeToolName)
-                ? esc(String(it.activeToolName).slice(0, 12))
+              const subMetaHtml = (st === 'running' && activeAction(it))
+                ? esc(activeAction(it))
                 : (st === 'waiting' ? dockStIc.waiting : (st === 'error' ? dockStIc.error : esc(fmtCost(it.costUsd || 0, this.currency))));
-              const label = it.shortPath && it.shortPath !== it.nickname ? `${it.nickname} · ${it.shortPath}` : (it.nickname || it.shortPath || 'Agent');
+              const label = it.shortPath && it.shortPath !== it.nickname ? `${it.nickname} · ${it.shortPath}` : (it.nickname || it.shortPath || '子代理');
               return `
                 <button type="button" class="prd-sub-row" data-prd-sub-id="${esc(it.threadId || '')}" data-st="${esc(st)}" title="${esc(label)} · ${esc(it.model || '')} · 上下文 ${Math.round(it.contextPercent || 0)}%">
                   <i class="prd-sub-dot" data-st="${esc(st)}"></i>
@@ -2506,7 +2513,7 @@
                 </button>`;
             }).join('') + `
               <button type="button" class="prd-sub-more" data-prd-act="open-subs">
-                <span>查看全部 ${totalSubs} 个子代理编队</span>${ic('chevronRight', 11)}
+                <span>查看全部 ${totalSubs} 个子代理</span>${ic('chevronRight', 11)}
               </button>`;
             if (subList._lastHtml !== nextSubHtml) { subList._lastHtml = nextSubHtml; subList.innerHTML = nextSubHtml; }
           }
@@ -2554,7 +2561,7 @@
             const alTip = waitBg > 0 ? `${waitBg} 个后台会话等待确认`
               : errBg > 0 ? `${errBg} 个后台会话出现异常`
               : liveBg > 0 ? `${liveBg} 个后台会话运行中`
-              : '后台会话刚完工';
+              : '后台会话刚完成';
             alEl.hidden = false;
             alEl.dataset.tone = tone;
             alEl.title = alTip;
@@ -2563,7 +2570,7 @@
           }
           bgList.hidden = !isOpen;
           if (isOpen) {
-            const stTipMap = { waiting: '等待确认', error: '执行异常', completed: '刚完工', running: '运行中' };
+            const stTipMap = { waiting: '等待确认', error: '执行异常', completed: '刚完成', running: '运行中' };
             const nextBgHtml = visBg.slice(0, 4).map(it => {
               const st = it.status || 'running';
               const startMs = Number(it.activeTurnStartedAt || 0);
@@ -2572,7 +2579,7 @@
               const metaHtml = st === 'running'
                 ? `${startMs ? `<span data-prd-bg-timer data-start-ms="${startMs}">${elapsedStr}</span>` : ''}${dockStIc.running}`
                 : (dockStIc[st] || dockStIc.running);
-              const tip = `${it.folderName ? `[${it.folderName}] ` : ''}${it.title || '后台会话'} · ${stTipMap[st] || '运行中'}${it.activeToolName ? ` (${it.activeToolName})` : ''}（点击切换）`;
+              const tip = `${it.folderName ? `[${it.folderName}] ` : ''}${it.title || '后台会话'} · ${stTipMap[st] || '运行中'}${activeAction(it) ? ` · ${activeAction(it)}` : ''}（点击切换）`;
               return `
                 <button type="button" class="prd-bg-row" data-prd-bg-tid="${esc(it.threadId || '')}" data-prd-bg-title="${esc(it.title || '')}" data-prd-bg-folder="${esc(it.folderName || '')}" data-st="${esc(st)}" title="${esc(tip)}">
                   <span class="prd-bg-name">${esc(it.title || '后台会话')}</span>
@@ -2608,11 +2615,11 @@
         return button;
       };
       const quota = (key, w) => {
-        if (!w) return box(key, '查看官方配额', '周', '—', 0);
+        if (!w) return box(key, '查看官方配额', '周剩余', '—', 0);
         const meta = describeWindowMeta(w);
         const rem = clamp(100 - w.usedPercent);
         const threshold = meta.isShort ? 20 : this.quotaWarnPct;
-        box(key, meta.fullLabel + '剩余', meta.shortTag, Math.round(rem) + '%', rem, threshold > 0 && rem <= threshold ? 'warn' : 'normal');
+        box(key, meta.fullLabel + '剩余', meta.shortTag + '剩余', Math.round(rem) + '%', rem, threshold > 0 && rem <= threshold ? 'warn' : 'normal');
       };
       if (w5 && ww) quota('reset', w5);
       else {
@@ -2622,8 +2629,8 @@
       quota('quota', ww || w5);
       const tier = getCtxTier(ctxPct);
       const tone = tier === 'boil' || tier === 'max' ? 'crit' : tier === 'warm' ? 'warn' : 'cyan';
-      box('context', '查看上下文占用与膨胀体检', 'CTX', Math.round(ctxPct) + '%', ctxPct, tone).dataset.ctxTier = tier;
-      box('cache', '查看实时速率与工具脉搏', '缓存', Math.round(cachePct) + '%', cachePct, 'ok');
+      box('context', '上下文已用比例，点击查看构成和压缩选项', '上下文', Math.round(ctxPct) + '%', ctxPct, tone).dataset.ctxTier = tier;
+      box('cache', '缓存命中率，点击查看生成速度和最近操作', '缓存命中', Math.round(cachePct) + '%', cachePct, 'ok');
       this.refreshRightDockResetPred(w5, ww);
       this.syncTurnProgressCard();
     }
@@ -2785,7 +2792,7 @@
         if (ds) { ds.setAttribute('cx', best.x.toFixed(1)); ds.setAttribute('cy', best.sy.toFixed(1)); }
         if (dc) { dc.setAttribute('cx', best.x.toFixed(1)); dc.setAttribute('cy', best.cy.toFixed(1)); }
         if (tip) {
-          tip.textContent = `#${best.idx} ${best.model || ''} · ${(best.speed || 0).toFixed(1)} tok/s · 缓存 ${(best.cacheRate || 0).toFixed(0)}% · TTFT ${best.firstTokenMs != null ? (best.firstTokenMs / 1000).toFixed(2) + 's' : '—'} · ${fmtCost(best.costUsd || 0, this.currency)}`;
+          tip.textContent = `#${best.idx} ${best.model || ''} · ${(best.speed || 0).toFixed(1)} tok/s · 缓存 ${(best.cacheRate || 0).toFixed(0)}% · 首字等待 ${toolDuration(best.firstTokenMs)} · ${fmtCost(best.costUsd || 0, this.currency)}`;
         }
       });
 
@@ -2848,7 +2855,7 @@
         el.id = 'pulse-side-optics';
         el.setAttribute('aria-label', '侧聊独立读数');
         const sr = el.attachShadow({ mode: 'open' });
-        sr.innerHTML = `<style>:host{display:inline-flex;align-items:center;gap:6px;flex:0 1 auto;min-width:0;max-width:100%;height:22px;padding:0 6px;margin:0 4px;border-radius:99px;font:500 11px/1 'Segoe UI Variable','Segoe UI',system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--color-token-text-secondary,#a1a1aa);background:transparent;user-select:none;-webkit-user-select:none;pointer-events:none;white-space:nowrap;overflow:hidden}:host([hidden]){display:none!important}.pso-it{display:inline-flex;align-items:center;gap:3px;white-space:nowrap}[hidden]{display:none!important}.pso-sep{width:1px;height:10px;background:rgba(255,255,255,0.12);flex:none}:host-context(html[data-pulse-light]) .pso-sep{background:rgba(24,24,27,0.12)}.pso-dot{width:5px;height:5px;border-radius:99px;background:#71717a;flex:none}:host([data-tone="normal"]) .pso-dot{background:var(--cp-accent)}:host([data-tone="fast"]) .pso-dot{background:#6ee7b7}:host([data-tone="stalled"]) .pso-dot{background:#f0bc5c}:host([data-fit="compact"]){gap:4px;padding:0 3px;margin:0 2px;font-size:10.5px}:host([data-fit="minimal"]){gap:3px;padding:0 2px;margin:0 1px;font-size:10.5px}:host([data-fit="hidden"]){display:none!important}</style><span class="pso-it pso-spd" data-mkey="speed" title="侧聊生成速度"><i class="pso-dot"></i><span data-s="tps">— tok/s</span></span><span class="pso-sep pso-sep-spd"></span><span class="pso-it pso-cache" data-mkey="cache" title="侧聊输入前缀缓存命中率"><span data-s="cache">缓存 —</span></span><span class="pso-sep pso-sep-cache"></span><span class="pso-it" data-mkey="context" title="侧聊上下文占比"><svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.24" stroke-width="1.1"/><circle data-s="ctx-arc" cx="8" cy="8" r="3.8" fill="none" stroke="var(--cp-accent)" stroke-width="2" stroke-dasharray="23.88" stroke-dashoffset="23.88" transform="rotate(-90 8 8)"/></svg><span data-s="ctx">—</span></span>`;
+        sr.innerHTML = `<style>:host{display:inline-flex;align-items:center;gap:6px;flex:0 1 auto;min-width:0;max-width:100%;height:22px;padding:0 6px;margin:0 4px;border-radius:99px;font:500 11px/1 'Segoe UI Variable','Segoe UI',system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--color-token-text-secondary,#a1a1aa);background:transparent;user-select:none;-webkit-user-select:none;pointer-events:none;white-space:nowrap;overflow:hidden}:host([hidden]){display:none!important}.pso-it{display:inline-flex;align-items:center;gap:3px;white-space:nowrap}[hidden]{display:none!important}.pso-sep{width:1px;height:10px;background:rgba(255,255,255,0.12);flex:none}:host-context(html[data-pulse-light]) .pso-sep{background:rgba(24,24,27,0.12)}.pso-dot{width:5px;height:5px;border-radius:99px;background:#71717a;flex:none}:host([data-tone="normal"]) .pso-dot{background:var(--cp-accent)}:host([data-tone="fast"]) .pso-dot{background:#6ee7b7}:host([data-tone="stalled"]) .pso-dot{background:#f0bc5c}:host([data-fit="compact"]){gap:4px;padding:0 3px;margin:0 2px;font-size:10.5px}:host([data-fit="minimal"]){gap:3px;padding:0 2px;margin:0 1px;font-size:10.5px}:host([data-fit="hidden"]){display:none!important}</style><span class="pso-it pso-spd" data-mkey="speed" title="侧聊生成速度"><i class="pso-dot"></i><span data-s="tps">— tok/s</span></span><span class="pso-sep pso-sep-spd"></span><span class="pso-it pso-cache" data-mkey="cache" title="侧聊缓存命中率，即输入内容中被重复利用的比例"><span data-s="cache">缓存 —</span></span><span class="pso-sep pso-sep-cache"></span><span class="pso-it" data-mkey="context" title="侧聊上下文占比"><svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.24" stroke-width="1.1"/><circle data-s="ctx-arc" cx="8" cy="8" r="3.8" fill="none" stroke="var(--cp-accent)" stroke-width="2" stroke-dasharray="23.88" stroke-dashoffset="23.88" transform="rotate(-90 8 8)"/></svg><span data-s="ctx">—</span></span>`;
         if (footerRow.children.length >= 2) footerRow.insertBefore(el, footerRow.children[1]);
         else footerRow.appendChild(el);
         this.sideHost = el;
@@ -3026,18 +3033,18 @@
       const above = shared && space < 34;
       const room = Math.floor(Math.max(34, above ? c.width - 148 : space));
       const compact = room < (locked ? 226 : 176);
-      const badge = gv.failed ? '未能获取' : gv.stale
+      const badge = gv.failed ? '' : gv.stale
         ? (gv.dirtyCount > 0 ? `缓存 ${gv.dirtyCount} 变更` : '缓存过期')
         : (!gv.clean && gv.dirtyCount > 0 ? `${gv.dirtyCount} 变更` : '');
       const mini = room < 74;
       const short = mini || (badge && room < (gv.stale || locked ? 134 : 105));
       const statusText = mini
-        ? (gv.failed ? '!' : gv.stale ? '缓存' : gv.dirtyCount > 999 ? '999+' : String(gv.dirtyCount))
+        ? (gv.stale ? '缓存' : gv.dirtyCount > 999 ? '999+' : String(gv.dirtyCount))
         : (gv.stale && room < 100 ? '缓存' : badge);
       const project = folder || '本地工作区';
       const html = `
-        ${!short && (!compact || !gv.branchRaw) ? `<span class="pg-folder">${ic('folder', 12)}<span class="pg-name">${esc(project)}</span></span>` : ''}
-        ${gv.branchRaw && !short ? `${compact ? '' : '<span style="opacity:.35">/</span>'}<span class="pg-br">${ic('branch', 11)}<span class="pg-name">${esc(gv.branchRaw)}</span></span>` : ''}
+        ${!short && (!compact || !gv.branchRaw || gv.failed) ? `<span class="pg-folder">${ic('folder', 12)}<span class="pg-name">${esc(project)}</span></span>` : ''}
+        ${gv.branchRaw && !short && !(compact && gv.failed) ? `${compact ? '' : '<span style="opacity:.35">/</span>'}<span class="pg-br">${ic('branch', 11)}<span class="pg-name">${esc(gv.branchRaw)}</span></span>` : ''}
         ${short && (!badge || (room >= 88 && !gv.stale)) ? ic(gv.branchRaw ? 'branch' : 'folder', 11) : ''}
         ${badge ? `<span class="pg-dirty">${esc(statusText)}</span>` : ''}
         ${locked && !short ? `<span class="pg-lock">${ic('lock', 10)}${compact ? '' : '已锁定'}</span>` : ''}
@@ -3157,7 +3164,7 @@
       const gv = this._resolveGitView();
       if (gv.failed || gv.stale || gv.clean) return '';
       const { gd, files, dirtyCount, totalAdd: add, totalDel: del, branchRaw: br } = gv;
-      const summary = gd?.summaryText || files.map(f => `- [${f.status || 'M'}] ${f.path}${f.add || f.del ? ` (+${f.add} / -${f.del})` : ''}`).join('\n');
+      const summary = gitSummary(gd?.summaryText || '') || files.map(f => `- [${gitStatus(f.status)}] ${f.path}${f.add || f.del ? ` (+${f.add} / -${f.del})` : ''}`).join('\n');
       if (!summary) return '';
       const statStr = (add || del) ? `，+${add} / -${del}` : '';
       const countStr = dirtyCount > files.length ? `共 ${dirtyCount} 个文件，清单展示前 ${files.length} 项` : `共 ${dirtyCount} 个文件`;
@@ -3177,6 +3184,16 @@
       const prevBranch = String(this.telemetry?.git?.branch || '');
       const nextBranch = String(tel?.git?.branch || '');
       const threadSwitched = nextTid !== this._lastThreadId && Boolean(this._lastThreadId || nextTid);
+      // A completed snapshot can be replayed indefinitely. Only a live transition gets a grace period.
+      if (threadSwitched || nextPhase !== 'completed') {
+        clearTimeout(this._turnDoneTimer);
+        this._turnDoneTimer = 0;
+      } else if (['thinking', 'tool', 'generating'].includes(prevPhase)) {
+        this._turnDoneTimer = setTimeout(() => {
+          this._turnDoneTimer = 0;
+          this.syncTurnProgressCard();
+        }, 3000);
+      }
       const repoChanged = prevCwd !== nextCwd || Boolean(prevBranch && nextBranch && prevBranch !== nextBranch);
       if (threadSwitched || repoChanged) {
         const sameRepo = this._isGitDiffMatch(this.gitDiffData, tel, false);
@@ -3228,7 +3245,7 @@
         }
         return r.height > 60 || (el.scrollHeight > 60 && getComputedStyle(el).display !== 'none');
       });
-      const shouldShow = Boolean(this.showTurnCard && !this.isRightDockShowingSteps() && tr && tr.parentElement && ts.items?.length && (isBusy || phase === 'completed'));
+      const shouldShow = Boolean(this.showTurnCard && !this.isRightDockShowingSteps() && tr && tr.parentElement && ts.items?.length && (isBusy || this._turnDoneTimer));
 
       if (!shouldShow) {
         if (this.turnCardEl) this.turnCardEl.hidden = true;
@@ -3304,7 +3321,7 @@
           <span class="ptp-title">
             ${collapsed ? `<span class="ptp-ic" style="background:transparent">${collapsedIcon}</span>` : ''}
             <strong>执行轨</strong>
-            <span class="ptp-badge">${ts.doneCount} / ${ts.totalCount}</span>
+            <span class="ptp-badge" title="最近步骤的完成情况，不代表整个任务的进度">${ts.doneCount} / ${ts.totalCount}</span>
             ${collapsed && activeItem ? `<span class="ptp-cur-inline">${esc(activeItem.label)}</span>` : `<span>${isBusy ? '进行中' : '已完成'}</span>`}
           </span>
           <div class="ptp-head-r">
@@ -3322,7 +3339,7 @@
               return `
                 <div class="ptp-item" data-st="${esc(it.status)}">
                   <span class="ptp-ic">${icon}</span>
-                  <span class="ptp-txt">${esc(it.label)}</span>
+                  <span class="ptp-txt" title="${esc(it.label)}">${esc(it.label)}</span>
                   ${it.durationMs != null ? `<span class="ptp-dur">${fmtDur(it.durationMs)}</span>` : ''}
                 </div>`;
             }).join('')}
@@ -3390,7 +3407,7 @@
       const spdBtn = bar.querySelector('[data-mkey="speed"]');
       if (spdBtn) {
         spdBtn.dataset.tone = sb.tone;
-        spdBtn.title = offline ? '后台托盘尚未连接：双击「启动 Codex 美化插件.cmd」开启实时数据同步' : '查看吞吐速度、成本节省与工具脉搏流';
+        spdBtn.title = offline ? '后台托盘尚未连接：双击「启动 Codex 美化插件.cmd」开启实时数据同步' : '每秒生成的 Token 数，点击查看速度和最近操作';
       }
       const setSlot = (k, txt) => { const el = bar.querySelector(`[data-slot="${k}"]`); if (el) el.textContent = txt; };
       setSlot('tps', offline ? '等待同步' : (spd > 0 ? `${spd.toFixed(1)} tok/s` : '待命'));
@@ -3424,8 +3441,8 @@
         ctxBtn.title = ctxTier === 'max'
           ? `上下文已达 ${Math.round(ctxPct)}%，建议立即 /compact 压缩`
           : isBoil
-            ? `上下文进入高热区间 (${Math.round(ctxPct)}%)，点击查看拆解与压缩`
-            : '查看精密液态上下文视窗与拆解';
+            ? `上下文占用较高 (${Math.round(ctxPct)}%)，点击查看拆解与压缩`
+            : '上下文已用比例，点击查看用量构成';
       }
       const ctxTag = bar.querySelector('[data-slot="ctx-tag"]');
       if (ctxTag) ctxTag.hidden = ctxTier !== 'max';
@@ -3460,8 +3477,8 @@
         const wwLbl = ww ? describeWindowMeta(ww).fullLabel : '周期配额';
         qBtn.dataset.quotaLow = String(quotaLow);
         qBtn.title = quotaLow
-          ? `${wwLbl}剩余 ${Math.round(wkRem)}%，已低于 ${this.quotaWarnPct}% 低水位警戒线`
-          : '查看官方配额池与耗尽预测';
+          ? `${wwLbl}剩余 ${Math.round(wkRem)}%，已低于 ${this.quotaWarnPct}% 提醒阈值`
+          : ([w5, ww].filter(Boolean).map(w => `${describeWindowMeta(w).label}剩余 ${Math.round(100 - w.usedPercent)}%`).join(' · ') || '额度尚未同步');
       }
     }
 
@@ -3830,7 +3847,9 @@
 
     positionPopover() {
       if (!this.openKind || !this.anchorBtn || !this.pop || this.pop.hidden) return;
-      const vw = window.innerWidth || 1280, vh = window.innerHeight || 800, m = 12, gap = 10;
+      const vw = window.innerWidth || 1280, vh = window.innerHeight || 800, m = 12;
+      // The first frame of cpSpringPop moves the menu 6px toward the composer.
+      const gap = this.openKind === 'git' && this.anchorBtn === this.gitBar ? 15 : 10;
       const br = this.anchorBtn.getBoundingClientRect();
       let aTop = br.top;
       if (this.openKind === 'git') {
@@ -3884,9 +3903,9 @@
           if (this.activeDiffLoading) {
             bodyHtml = `<div class="pv-diff-empty">正在读取 <code>${esc(shortName)}</code> 改动片段…</div>`;
           } else if (!fd || !fd.ok) {
-            bodyHtml = `<div class="pv-diff-empty">无法读取该文件 Diff（${esc(fd?.error || '无本地改动或非 Git 仓库')}）</div>`;
+            bodyHtml = `<div class="pv-diff-empty">${esc(readFailure(fd?.error, '暂时无法预览文件改动，请稍后重试'))}</div>`;
           } else if (fd.binary) {
-            bodyHtml = `<div class="pv-diff-empty">二进制文件不支持文本 Diff 预览，可直接插路径交给 Codex 分析。</div>`;
+            bodyHtml = `<div class="pv-diff-empty">此文件没有可预览的文本，可插入路径交给 Codex 分析。</div>`;
           } else if (fd.note) {
             bodyHtml = `<div class="pv-diff-empty">${esc(fd.note)}</div>`;
           } else if (!String(fd.diffText || '').trim()) {
@@ -3915,7 +3934,7 @@
             </div>
             <div class="pv-git-body">${bodyHtml}</div>
             <div class="pv-foot pv-diff-foot">
-              <button type="button" class="pv-chip-btn pv-chip-pri" data-pv-diff-review>${ic('search', 11)}<span>精准审阅此文件</span></button>
+              <button type="button" class="pv-chip-btn pv-chip-pri" data-pv-diff-review>${ic('search', 11)}<span>审阅此文件</span></button>
               <div class="pv-diff-fr">
                 <button type="button" class="pv-chip-btn" data-pv-diff-insert>${ic('fileCode', 11)}<span>插入路径</span></button>
                 <button type="button" class="pv-chip-btn" data-pv-diff-copy>${ic('copy', 11)}<span>复制路径</span></button>
@@ -3952,8 +3971,8 @@
             ${shownFiles.length ? `
               <div class="pv-git-list">
                 ${shownFiles.map(f => `
-                  <button type="button" class="pv-git-row" data-pv-gitfile="${esc(f.path)}" title="点击站内预览 Diff 改动">
-                    <span class="pv-git-st" data-st="${esc(f.status || 'M')}">${esc(f.status || 'M')}</span>
+                  <button type="button" class="pv-git-row" data-pv-gitfile="${esc(f.path)}" title="点击查看文件改动">
+                    <span class="pv-git-st" data-st="${esc(f.status || 'M')}">${esc(gitStatus(f.status))}</span>
                     <span class="pv-git-path">${esc(f.path)}</span>
                     ${(f.add || f.del) ? `<span class="pv-git-num">${f.add ? `<b>+${f.add}</b>` : ''}${f.del ? `<em>-${f.del}</em>` : ''}</span>` : ''}
                     <span class="pv-git-eye">${ic('chevronRight', 11)}</span>
@@ -3981,7 +4000,7 @@
         ];
         const prevVial = this.vial;
         const savedBySess = Number(s.cacheSavedUsd || 0) >= 0.004;
-        const savedLbl = savedBySess ? '会话已省' : '今日已省';
+        const savedLbl = savedBySess ? '会话约省' : '今日约省';
         const savedAmt = savedBySess ? s.cacheSavedUsd : (t.cacheSavedUsd || 0);
         const subBadge = s.isSubagent ? ` · 子代理 ${s.agentNickname || ''}` : '';
         this.pop.innerHTML = `
@@ -4000,9 +4019,9 @@
                 <span>${fmtTok(used, this.unit)} / ${fmtTok(cap, this.unit)}</span>
               </div>
               <div class="pv-sub-telemetry">
-                <span>TTFT ${s.firstTokenMs != null ? (s.firstTokenMs / 1000).toFixed(2) + 's' : '—'}</span>
+                <span>首字等待 ${toolDuration(s.firstTokenMs)}</span>
                 <span>·</span>
-                <span>命中 ${(s.cacheHitRate || 0).toFixed(1)}%</span>
+                <span>缓存命中 ${(s.cacheHitRate || 0).toFixed(1)}%</span>
                 <span>·</span>
                 <span>${savedLbl} ${fmtCost(savedAmt, this.currency)}</span>
               </div>
@@ -4102,7 +4121,7 @@
         this.pop.innerHTML = `
           <div class="pv-head">
             <div class="pv-kicker-wrap">
-              <span class="pv-kicker">官方配额池</span>
+              <span class="pv-kicker">官方额度</span>
               <span class="pv-plan-tag">${esc((q.plan || 'ACCOUNT').toUpperCase())}</span>
             </div>
             <div class="pv-head-acts">
@@ -4122,7 +4141,7 @@
               const hasPace = Number.isFinite(w.pacePercent);
               const deltaTone = Number.isFinite(delta) ? (delta >= 0 ? 'ok' : 'warn') : '';
               const deltaTxt = Number.isFinite(delta)
-                ? (delta >= 0 ? `结余 +${delta.toFixed(1)}%` : `超前 ${Math.abs(delta).toFixed(1)}%`)
+                ? (delta >= 0 ? `结余 +${delta.toFixed(1)}%` : `多用 ${Math.abs(delta).toFixed(1)}%`)
                 : (rst ? fmtRemPrefix(rst) : '等待样本');
               const allowLbl = isShort ? '每小时可用' : '日均可用';
               const allowVal = !isShort && w.dailyAllowance
@@ -4169,7 +4188,7 @@
                 </div>
                 <div class="pv-qmetrics">
                   <div class="pv-qm-cell">
-                    <span class="pv-qm-lbl">匀速水位</span>
+                    <span class="pv-qm-lbl">按时间应剩</span>
                     <b class="pv-qm-val">${hasPace ? `${w.pacePercent.toFixed(0)}%` : '—'}</b>
                     <small class="pv-qm-sub"${deltaTone ? ` data-tone="${deltaTone}"` : ''}>${esc(deltaTxt)}</small>
                   </div>
@@ -4211,7 +4230,7 @@
       const fmtDur = ms => !Number.isFinite(ms) ? '' : (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`);
       this.pop.innerHTML = `
         <div class="pv-head">
-          <span class="pv-kicker">实时吞吐与工具</span>
+          <span class="pv-kicker">生成速度与最近操作</span>
           <button type="button" class="pv-icon-btn" data-pv-close aria-label="关闭">${ic('x', 13)}</button>
         </div>
         <div class="pv-speed-top">
@@ -4221,22 +4240,22 @@
             <span>${(t.costUsd || 0) >= 0.004 ? `今日 ${fmtCost(t.costUsd || 0, this.currency)} (已省 <b>${fmtCost(t.cacheSavedUsd || 0, this.currency)}</b>)` : `会话 ${fmtCost(s.costUsd || 0, this.currency)} (已省 <b>${fmtCost(s.cacheSavedUsd || 0, this.currency)}</b>)`}</span>
           </div>
         </div>
-        <div class="pv-wave-box" id="pv-wave-interactive" title="左右移动鼠标查看逐轮吞吐与花费">${chart.svg}</div>
+        <div class="pv-wave-box" id="pv-wave-interactive" title="左右移动鼠标查看每轮生成速度和估算费用">${chart.svg}</div>
         <div class="pv-xreadout" id="pv-xreadout">${lastPt ? `#${lastPt.idx} ${esc(lastPt.model || '')} · ${(lastPt.speed || 0).toFixed(1)} tok/s · 缓存 ${(lastPt.cacheRate || 0).toFixed(0)}% · ${fmtCost(lastPt.costUsd || 0, this.currency)}` : '移动鼠标至曲线上方可查看逐轮快照'}</div>
-        <div class="pv-wave-legend"><span><i style="background:#38bdf8"></i>输出速度 tok/s</span><span><i style="background:#38e8c6"></i>前缀缓存命中 %</span></div>
+        <div class="pv-wave-legend"><span><i style="background:#38bdf8"></i>生成速度（Token/秒）</span><span><i style="background:#38e8c6"></i>缓存命中率</span></div>
         ${recentTools.length ? `
           <div class="pv-tool-stream">
-            <div class="pv-ts-head"><span>最近工具调用脉搏</span><b>共 ${this.telemetry?.tools?.totalCalls || recentTools.length} 次</b></div>
+            <div class="pv-ts-head"><span>最近操作</span><b>近期 ${this.telemetry?.tools?.totalCalls || recentTools.length} 次</b></div>
             <div class="pv-ts-list">
               ${recentTools.map(tc => `
-                <span class="pv-ts-pill" data-ok="${tc.ok !== false}">
-                  <i></i><span>${kindIcon(tc.kind)} ${esc(tc.name)}</span>${tc.durationMs != null ? `<small>${fmtDur(tc.durationMs)}</small>` : ''}
+                <span class="pv-ts-pill" data-ok="${tc.ok !== false}" title="${esc(tc.label || shortToolName(tc.name))} · ${esc(tc.name)}">
+                  <i></i><span>${kindIcon(tc.kind)} ${esc(tc.label?.split(' · ')[0] || shortToolName(tc.name))}</span>${tc.durationMs != null ? `<small>${fmtDur(tc.durationMs)}</small>` : ''}
                 </span>`).join('')}
             </div>
           </div>` : ''}
         <div class="pv-foot">
           <span>会话 ${fmtCost(s.costUsd || 0, this.currency)}${s.subagentCount ? `（含 ${s.subagentCount} 子代理）` : ''} · 压缩 ${s.compactions || 0} 次</span>
-          <button type="button" class="pv-link-btn" data-pv-dash="tasks"><span>提示词与会话账本</span>${ic('arrowRight', 12)}</button>
+          <button type="button" class="pv-link-btn" data-pv-dash="tasks"><span>提示词与会话记录</span>${ic('arrowRight', 12)}</button>
         </div>
       `;
     }
@@ -4246,6 +4265,7 @@
       clearTimeout(this._guardNoticeTimer);
       clearTimeout(this._inlineFitTimer);
       clearInterval(this._dockTickTimer);
+      clearTimeout(this._turnDoneTimer);
       this._inlineFitTier = 0;
       this._inlineAutoHidden = false;
       this.orbSpinner?.destroy();
@@ -4272,7 +4292,38 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
+  // Older hosts and cached snapshots may only have the underlying tool identifier.
+  const toolNames = new Map(Object.entries({
+    exec: '执行脚本', exec_command: '执行终端命令', run_shell: '执行终端命令', shell: '执行终端命令',
+    wait: '等待执行结果', write_stdin: '等待执行结果', sleep: '定时等待', request_user_input_async: '向你提问',
+    request_user_input: '向你提问', apply_patch: '修改文件', view_image: '查看图片', read_file: '读取文件',
+    run_tests: '运行测试', pytest: '运行测试', lint: '检查代码', web_search: '搜索网页', update_plan: '更新计划',
+    spawn_agent: '启动子任务', wait_agent: '等待子任务', send_message: '协调子任务', send_message_to_user_async: '发送进度提醒'
+  }));
+  const shortToolName = name => toolNames.get(name) || (/^mcp__/.test(name) ? '调用扩展' : '调用其他工具');
+  const activeAction = item => item.activeToolLabel?.split(' · ')[0]
+    || (item.activeToolLabel == null && item.activeToolName ? shortToolName(item.activeToolName) : '');
+  const toolDuration = ms => !Number.isFinite(ms) ? '—'
+    : ms < 1000 ? `${Math.round(ms)} 毫秒` : `${Math.round(ms / 10) / 100} 秒`;
+  const gitStatus = code => ({ M: '修改', A: '新增', D: '删除', R: '重命名', C: '复制', U: '冲突', T: '类型变更', '?': '未跟踪' })[code] || '变更';
+  const gitSummary = text => text.replace(/^(- )?\[([MADRCUT?])\] /gm, (_, dash, code) => `${dash || ''}[${gitStatus(code)}] `);
+  function readFailure(code, fallback) {
+    if (/timeout|timed?\s*out/i.test(code)) return '操作超时，请稍后重试';
+    if (/EACCES|EPERM|permission denied/i.test(code)) return '权限不足，请检查文件夹权限';
+    if (/ENOSPC/.test(code)) return '磁盘空间不足';
+    if (/EBUSY/.test(code)) return '文件正在使用，请关闭后重试';
+    if (/not[- ](?:a[- ])?git[- ]repo/i.test(code)) return '当前目录不是 Git 仓库';
+    if (/path-escape|symlink-escape/.test(code)) return '文件在项目目录之外，无法预览';
+    if (/invalid-cwd|invalid-path|path-check-failed|ENOENT/.test(code)) return '无法访问文件或目录，请检查路径';
+    if (/git-status-failed|git-diff-failed|untracked-read-failed/.test(code)) return '读取改动失败，请检查文件是否可访问';
+    if (code === 'size-out-of-range') return '导出内容为空或超过 4 MB';
+    if (code === 'empty-content') return '没有可导出的内容';
+    if (code === 'export-name-conflict') return '已有同名文件，请更改文件名';
+    return fallback;
+  }
+
   window.__CodexPulseOptics = {
+    shortToolName, activeAction, toolDuration, gitStatus, gitSummary, readFailure,
     localDateStr,
     InlineOpticsController,
     PulseCoreMeter,

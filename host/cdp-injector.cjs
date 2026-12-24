@@ -1643,6 +1643,7 @@ class CdpInjector extends EventEmitter {
         activePhase: it.activePhase,
         waitingForInput: Boolean(it.waitingForInput),
         activeSubagentCount: it.activeSubagentCount || 0,
+        completedAt: it.completedAt || 0,
         updatedAt: it.updatedAt || 0
       }));
     } else {

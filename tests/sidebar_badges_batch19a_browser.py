@@ -44,7 +44,7 @@ def run(page, snapshot):
           { threadId: '11111111-1111-4111-8111-111111111111', title: 'Fix layout', status: 'running', folderName: 'codex-pulse' },
           { threadId: '22222222-2222-4222-8222-222222222222', title: 'Fix layout', status: 'idle', folderName: 'codex-pulse' },
           { threadId: '33333333-3333-4333-8333-333333333333', title: 'Subagent wait', status: 'waiting', folderName: 'codex-pulse' },
-          { threadId: '44444444-4444-4444-8444-444444444444', title: 'Done task', status: 'completed', folderName: 'codex-pulse' },
+          { threadId: '44444444-4444-4444-8444-444444444444', title: 'Done task', status: 'completed', completedAt: Date.now(), folderName: 'codex-pulse' },
           { threadId: '55555555-5555-4555-8555-555555555555', title: 'Extra', status: 'error', folderName: 'archived-proj' },
         ]
       };
@@ -82,7 +82,7 @@ def run(page, snapshot):
           { threadId: '11111111-1111-4111-8111-111111111111', title: 'Fix layout', status: 'idle' },
           { threadId: '22222222-2222-4222-8222-222222222222', title: 'Fix layout', status: 'waiting' },
           { threadId: '33333333-3333-4333-8333-333333333333', title: 'Subagent wait', status: 'waiting' },
-          { threadId: '44444444-4444-4444-8444-444444444444', title: 'Done task', status: 'completed' },
+          { threadId: '44444444-4444-4444-8444-444444444444', title: 'Done task', status: 'completed', completedAt: Date.now() },
         ]
       });
       await raf(2);
@@ -102,7 +102,7 @@ def run(page, snapshot):
       pr.setAttribute('data-app-action-sidebar-project-collapsed', 'true');
       pr.setAttribute('aria-expanded', 'false');
       await raf(2); await wait(40);
-      const collapsedOk = badgeOf('b19a-proj-row') === 'running'
+      const collapsedOk = badgeOf('b19a-proj-row') === 'waiting'
         && !badgeOf('b19a-t1') && !badgeOf('b19a-t2') && !badgeOf('b19a-t3') && !badgeOf('b19a-t4');
 
       // Re-expand project (same timestamp) -> children ONLY, folder cleared
@@ -148,3 +148,73 @@ def run(page, snapshot):
     }""", snapshot)
     assert all(res.values()), res
     print('PASS Batch 19a Sidebar Progress Badge Placement:', res)
+    page.evaluate("""async snap => {
+      const api=__codexPulseApi, check=(ok,msg)=>{if(!ok) throw Error(msg)};
+      const pause=ms=>new Promise(r=>setTimeout(r,ms));
+      const side=document.querySelector('aside.left-nav, #root aside');
+      const section=document.createElement('div');
+      section.setAttribute('data-app-action-sidebar-section','');
+      section.innerHTML='<div data-sidebar-archive-motion style="width:150px;display:flex;align-items:center">'+
+        '<button data-app-action-sidebar-section-toggle aria-expanded="false" style="flex:1">最近</button>'+
+        '<div data-sidebar-section-status><span role="status"><div data-loading-indicator></div></span></div></div>'+
+        '<div data-sidebar-project-container-id="one"><div data-app-action-sidebar-project-row aria-expanded="false" data-app-action-sidebar-project-label="One">One</div></div>';
+      side.append(section);
+      const head=section.firstChild, toggle=head.firstChild, box=section.lastChild, project=box.firstChild;
+      const rows=['completed','running','error','waiting'].map((status,i)=>{
+        const row=document.createElement('div');
+        row.dataset.appActionSidebarThreadRow='true';
+        row.dataset.sidebarArchiveThreadId='11111111-1111-4111-8111-11111111111'+i;
+        row.textContent='Row '+i;
+        row.style='width:150px;height:30px';
+        box.append(row);
+        return row;
+      });
+      const tel={...snap, projects:[], sessionsList:rows.map((r,i)=>({folderName:'One',threadId:r.dataset.sidebarArchiveThreadId,
+        status:['completed','running','error','waiting'][i],completedAt:Date.now()}))};
+      const sync=()=>__codexPulseUpdate(structuredClone(tel));
+      const badge=r=>r.querySelector(':scope>.pulse-sb-badge');
+      const status=r=>badge(r)?.dataset.st;
+      const dot=r=>badge(r)?.querySelector('.psb-unread');
+      sync();
+      rows[0].dataset.sidebarIndicator='unread';
+      await pause(60);
+      check(status(head)==='waiting' && dot(head) && status(project)==='waiting' && dot(project),'waiting plus unread');
+      const anim=dot(head).getAnimations()[0];
+      check(anim,'new reply flash');
+      sync();sync();
+      check(dot(head).getAnimations()[0]===anim,'refresh replayed animation');
+      tel.sessionsList[3].status='idle';sync();
+      check(status(head)==='error' && dot(head),'error above running');
+      tel.sessionsList[2].status='idle';sync();
+      check(status(head)==='running' && dot(head),'running plus unread');
+      head.querySelector('[data-sidebar-section-status]').remove();
+      tel.sessionsList[1].status='idle';sync();
+      check(status(head)==='unread' && status(project)==='unread','unread suppresses its own check');
+      toggle.ariaExpanded='true';project.ariaExpanded='true';
+      await pause(60);
+      check(!badge(head) && !badge(project) && dot(rows[0]) && !dot(rows[0]).getAnimations().length,'expand without read or replay');
+      for(const light of [true,false]){
+        document.documentElement.toggleAttribute('data-pulse-light',light);
+        check(dot(rows[0]).offsetWidth===7 && getComputedStyle(dot(rows[0])).backgroundImage.includes('gradient'),'light/dark dot');
+      }
+      rows[0].removeAttribute('data-sidebar-indicator');
+      tel.sessionsList[0].completedAt=Date.now()-9300;
+      sync();
+      check(status(rows[0])==='completed','read within grace period');
+      await pause(850);
+      check(!badge(rows[0]),'expiry without telemetry');
+      rows[0].dataset.sidebarIndicator='unread';sync();
+      check(status(rows[0])==='unread','old unread stays');
+      delete rows[0].dataset.sidebarIndicator;sync();
+      check(!badge(rows[0]),'old read has no check');
+      rows[0].dataset.appActionSidebarThreadActive='true';
+      rows[1].dataset.appActionSidebarThreadActive='true';
+      rows[1].setAttribute('aria-hidden','true');
+      check(api.detectActiveUiThread()?.threadId===rows[0].dataset.sidebarArchiveThreadId,'hidden stale selection');
+      rows[1].removeAttribute('aria-hidden');
+      check(!api.detectActiveUiThread(),'ambiguous visible selection');
+      api.setSidebarBadges(false);
+      check(!section.querySelector('.pulse-sb-badge'),'disable cleanup');
+      section.remove(); api.setSidebarBadges(true);__codexPulseUpdate(snap);
+    }""", snapshot)
+    print('PASS Sidebar unread, flash, mixed state priority, expiry, native selection and teardown')

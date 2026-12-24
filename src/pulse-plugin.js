@@ -26,7 +26,7 @@
     const PREF_TS_KEY = 'codex-pulse.v52.updatedAt';
     const { COMPANIONS, COMPANION_ORDER, ACCESSORIES, PET_TINTS, FX_LEVELS, BUBBLE_MODES, MAX_ACTIVE, resolveOutfit, computeMilestones, computeBondLevel, evaluateProgression, PixelStageController } = window.__CodexPulsePixelStage;
     const { InlineOpticsController, CURRENCIES, localDateStr } = window.__CodexPulseOptics;
-    const { PALETTES, LEGACY_THEME_MAP, LEGACY_RIM_MAP, LEGACY_WALL_MAP, ACCENT_PRESETS, CODE_FONTS, RIM_TONES, PRESET_GRADIENTS, AMBIENT_SCENES, READING_WIDTHS, SCENE_PRESETS, PrismSurfaceController } = window.__CodexPulseSurface;
+    const { PALETTES, LEGACY_THEME_MAP, LEGACY_RIM_MAP, LEGACY_WALL_MAP, ACCENT_PRESETS, CODE_FONTS, RIM_TONES, PRESET_GRADIENTS, AMBIENT_SCENES, READING_WIDTHS, SCENE_PRESETS, PrismSurfaceController, wallIds } = window.__CodexPulseSurface;
     const { WorkbenchEnhancerController } = window.__CodexPulseEnhancer;
     const { WorkbenchModalController, DEFAULT_QUICK_PROMPTS } = window.__CodexPulseWorkbench;
 
@@ -94,7 +94,10 @@
       communityForecast: false,
       dockFilesOpen: false,
       wallSlot: 1,
+      themeWall: false,
+      wallOrder: wallIds, wallChecks: [], wallRun: false, wallShuffle: false, wallSeconds: 30,
       wallVersions: {},
+      wallLooks: {},
       wallSlotDark: 0,
       wallSlotLight: 0,
       compact: false,
@@ -164,14 +167,22 @@
       }
       if (raw.wallVersions && typeof raw.wallVersions === 'object') {
         out.wallVersions = {};
-        for (let i = 1; i <= 6; i++) {
+        for (const i of wallIds) {
           const v = raw.wallVersions[i];
           if (typeof v === 'string' && v) out.wallVersions[i] = v.slice(0, 80);
         }
       }
-      if (Number.isFinite(Number(raw.wallSlot))) out.wallSlot = Math.max(1, Math.min(6, Math.round(Number(raw.wallSlot))));
-      if (Number.isFinite(Number(raw.wallSlotDark))) out.wallSlotDark = Math.max(0, Math.min(6, Math.round(Number(raw.wallSlotDark))));
-      if (Number.isFinite(Number(raw.wallSlotLight))) out.wallSlotLight = Math.max(0, Math.min(6, Math.round(Number(raw.wallSlotLight))));
+      out.wallLooks = {};
+      for (const i of wallIds) {
+        const item = raw.wallLooks?.[i];
+        if (item && typeof item === 'object') {
+          const version = out.wallVersions[i] || (typeof item.version === 'string' ? item.version.slice(0, 80) : '');
+          out.wallLooks[i] = window.__CodexPulseSurface.wallLook(item, version);
+        }
+      }
+      if (Number.isFinite(Number(raw.wallSlot))) out.wallSlot = Math.max(1, Math.min(wallIds.length, Math.round(Number(raw.wallSlot))));
+      if (Number.isFinite(Number(raw.wallSlotDark))) out.wallSlotDark = Math.max(0, Math.min(wallIds.length, Math.round(Number(raw.wallSlotDark))));
+      if (Number.isFinite(Number(raw.wallSlotLight))) out.wallSlotLight = Math.max(0, Math.min(wallIds.length, Math.round(Number(raw.wallSlotLight))));
       if (typeof raw.readingWidth === 'string' && READING_WIDTHS?.[raw.readingWidth]) out.readingWidth = raw.readingWidth;
       if (typeof raw.bubbleMode === 'string' && BUBBLE_MODES?.[raw.bubbleMode]) {
         out.bubbleMode = raw.bubbleMode;
@@ -266,6 +277,17 @@
       if (Number.isFinite(Number(raw.wallBlur))) out.wallBlur = Math.max(0, Math.min(32, Math.round(Number(raw.wallBlur))));
       if (Number.isFinite(Number(raw.wallDim))) out.wallDim = Math.max(0, Math.min(85, Math.round(Number(raw.wallDim))));
       if (Number.isFinite(Number(raw.convScrim))) out.convScrim = Math.max(20, Math.min(96, Math.round(Number(raw.convScrim))));
+      const validIds = ids => Array.isArray(ids) ? ids.filter(id => wallIds.includes(id)) : [];
+      out.wallOrder = [...new Set([...validIds(raw.wallOrder), ...wallIds])];
+      const checks = new Set(validIds(raw.wallChecks));
+      out.wallChecks = out.wallOrder.filter(i => checks.has(i));
+      out.wallRun = raw.wallRun === true && out.wallChecks.length >= 2 && out.wallpaper === 'custom';
+      out.themeWall = raw.themeWall === true;
+      out.wallShuffle = raw.wallShuffle === true;
+      if ([5,10,15,30,60,300].includes(Number(raw.wallSeconds))) out.wallSeconds = Number(raw.wallSeconds);
+      for (const k of ['inputOpacity','inputBlur','dockOpacity','dockBlur']) {
+        if (Number.isFinite(raw[k])) out[k] = Math.max(0, Math.min(k.endsWith('Blur') ? 32 : 100, Math.round(raw[k])));
+      }
       if (Number.isFinite(Number(raw.panelOpacity))) out.panelOpacity = Math.max(45, Math.min(98, Math.round(Number(raw.panelOpacity))));
       if (Number.isFinite(Number(raw.wallSpeed))) out.wallSpeed = Math.max(10, Math.min(100, Math.round(Number(raw.wallSpeed))));
       if (raw.wallInteract != null && Number.isFinite(Number(raw.wallInteract))) out.wallInteract = Math.max(0, Math.min(100, Math.round(Number(raw.wallInteract))));
@@ -1246,7 +1268,7 @@
       .pm-kpi-warn strong{color:#e5c37a}
       :host([data-light="true"]) .pm-kpi-warn strong{color:#b45309}
       .pm-kpi strong small{font-size:11px;font-weight:400;color:var(--sec)}
-      .pm-kpi small{font-size:11px;color:var(--sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .pm-kpi small{font-size:11px;color:var(--sec);overflow-wrap:anywhere}
       .pm-card{
         position:relative;overflow:hidden;flex-shrink:0;
         padding:14px 15px;border-radius:11px;
@@ -1363,17 +1385,25 @@
       .pm-sess-meta strong{font-size:12px;font-weight:500;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .pm-sess-meta small{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--ter);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .pm-empty{font-size:12px;color:var(--ter);text-align:center;padding:12px 0;margin:0}
-      .pm-tool-list{display:grid;gap:8px}
-      .pm-tool-row{display:grid;gap:4px}
-      .pm-tool-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px}
+      .pm-tool-list,.pm-tool-row,.pm-tool-recent{display:grid;grid-template-columns:minmax(0,1fr)}
+      .pm-tool-list{gap:10px}
+      .pm-tool-more summary{cursor:pointer;color:var(--sec);font-size:11px}
+      .pm-tool-more[open] summary{margin-bottom:9px}
+      .pm-tool-row{gap:4px}
+      .pm-tool-top{display:grid;grid-template-columns:minmax(0,1fr) auto 9em;align-items:center;gap:8px;font-size:11.5px}
+      .pm-tool-top span:last-child{text-align:right}
+      @media(max-width:400px){
+        .pm-tool-top{grid-template-columns:minmax(0,1fr) auto}
+        .pm-tool-top b{grid-column:1/-1}
+      }
       .pm-tool-top b{font-weight:500;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .pm-tool-top span{font-size:11px;color:var(--sec);font-variant-numeric:tabular-nums;white-space:nowrap}
-      .pm-tool-err{color:#e87d8a;font-weight:600}
+      .pm-tool-err{color:#e87d8a;font-weight:600;font-style:normal;flex:none}
       :host([data-light="true"]) .pm-tool-err{color:#be123c}
       .pm-tool-bar{height:3px;border-radius:99px;background:var(--elev);overflow:hidden}
       .pm-tool-bar i{display:block;height:100%;border-radius:99px;background:var(--ac)}
-      .pm-tool-recent{display:grid;gap:4px;padding-top:9px;border-top:1px solid var(--bdr)}
-      .pm-tool-rhead{font-size:10.5px;color:var(--ter);letter-spacing:.02em;margin-bottom:2px}
+      .pm-tool-recent{gap:7px;padding-top:10px;border-top:1px solid var(--bdr)}
+      .pm-tool-rhead{display:flex;justify-content:space-between;font-size:11px;color:var(--sec);margin-bottom:2px}
       .pm-tool-ritem{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--sec)}
       .pm-tool-rdot{width:5px;height:5px;border-radius:50%;flex:none;background:#4ade80}
       .pm-tool-rdot[data-err="true"]{background:#e87d8a}
@@ -2003,7 +2033,7 @@
       .pv-git-list{display:grid;gap:3px;max-height:220px;overflow:auto}
       .pv-git-row{display:flex;align-items:center;gap:7px;width:100%;padding:5px 7px;border-radius:6px;text-align:left;font-size:11.5px;color:var(--fg)}
       .pv-git-row:hover{background:var(--hover)}
-      .pv-git-st{width:16px;height:16px;display:grid;place-items:center;border-radius:4px;background:var(--elev);font:600 10px/1 Consolas,monospace;color:var(--sec);flex:none}
+      .pv-git-st{min-width:28px;padding:0 3px;height:16px;display:grid;place-items:center;border-radius:4px;background:var(--elev);font:600 10px/1 Consolas,monospace;color:var(--sec);flex:none}
       .pv-git-st[data-st="A"]{color:#22c55e}
       .pv-git-st[data-st="D"]{color:#ef4444}
       .pv-git-st[data-st="?"]{color:#f59e0b}
@@ -2032,8 +2062,9 @@
       .pm-health-bar[data-level="warning"]{border-color:rgba(217,119,6,0.34)}
       .pm-health-bar[data-level="critical"]{border-color:rgba(239,68,68,0.42)}
       .pm-hotspot-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-      .pm-hotspot-col{display:grid;gap:5px;padding:8px 10px;border-radius:8px;background:var(--card);border:1px solid var(--bdr);align-content:start}
-      .pm-hrow{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--sec)}
+      @media(max-width:420px){.pm-hotspot-grid{grid-template-columns:minmax(0,1fr)}}
+      .pm-hotspot-col{display:grid;grid-template-columns:minmax(0,1fr);gap:5px;padding:8px 10px;border-radius:8px;background:var(--card);border:1px solid var(--bdr);align-content:start}
+      .pm-hrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--sec)}
       .pm-hrow b{color:var(--fg);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       .pm-hrow span{flex:none;font-size:10.5px;color:var(--ter)}
       .pm-hrow.is-err span{color:#f87171;font-weight:600}
@@ -2169,6 +2200,9 @@
       :host([data-light="true"]) #pulse-right-dock::before{
         background:linear-gradient(90deg, transparent, rgba(255,255,255,0.95), transparent);
       }
+      :host([data-dock-bg]) #pulse-right-dock{background:color-mix(in srgb,var(--card) var(--dock-op),transparent)!important}
+      :host([data-dock-bg]) #pulse-right-dock::after{display:none}
+      :host([data-dock-blur]) #pulse-right-dock#pulse-right-dock:not([data-peek-through=true]){backdrop-filter:var(--dock-blur)!important;-webkit-backdrop-filter:var(--dock-blur)!important}
       .prd-head{display:flex;align-items:center;justify-content:space-between;padding:10px 12px 8px}
       .prd-title{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:500;color:var(--sec)}
       .prd-dot,.prdt-dot{width:6px;height:6px;border-radius:50%;background:var(--ter);flex:none}
@@ -2180,6 +2214,7 @@
       .prd-ic-btn{width:24px;height:24px;border-radius:6px;color:var(--ter);display:grid;place-items:center}
       .prd-ic-btn:hover{background:var(--hover);color:var(--fg)}
       .prd-sec{padding:6px 10px 8px;border-top:1px solid var(--bdr);display:grid;gap:3px;flex:none}
+      .prd-sec,.prd-steps,.prd-flist,.prd-sub-list,.prd-bg-list{grid-template-columns:minmax(0,1fr)}
       .prd-menu{border-top:0;padding-top:2px}
       .prd-row{
         display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;
@@ -2231,7 +2266,7 @@
       }
       .prd-frow-wrap:hover .prd-fdiff,.prd-fdiff:focus-visible{opacity:1}
       .prd-fdiff:hover{background:var(--hover);color:var(--fg)}
-      .prd-fst{width:14px;height:14px;display:grid;place-items:center;border-radius:3px;background:var(--elev);font:600 9.5px/1 Consolas,monospace;flex:none}
+      .prd-fst{min-width:25px;padding:0 2px;height:14px;display:grid;place-items:center;border-radius:3px;background:var(--elev);font:600 9.5px/1 Consolas,monospace;flex:none}
       .prd-fst[data-st="A"]{color:#22c55e}
       .prd-fst[data-st="D"]{color:#ef4444}
       .prd-fst[data-st="?"]{color:#f59e0b}
@@ -2283,6 +2318,7 @@
         font:500 10px/1.3 Consolas,'Segoe UI',monospace;color:var(--sec);
       }
       .prd-orb-txt small{font-size:10.5px;line-height:1.45;color:var(--sec);white-space:normal;text-wrap:balance;word-break:keep-all;overflow-wrap:anywhere}
+      .prd-orb-txt small[data-project]{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
       /* 14-LED Precision Tactile Matrix Progress Capsule (Zero Garish Gradient) */
       .prd-led-bar{
@@ -2717,6 +2753,14 @@
       .pm-slot-cell.is-active{border-color:var(--ac);box-shadow:0 0 0 1px color-mix(in srgb,var(--ac) 35%,transparent)}
       .pm-slot-main{position:relative;width:100%;height:58px;display:grid;place-items:center;overflow:hidden;padding:0}
       .pm-slot-thumb{width:100%;height:100%;object-fit:cover;display:block}
+      .has-media .pm-slot-main{touch-action:none;user-select:none;cursor:grab}
+      .pm-slot-cell.sorting{overflow:visible;z-index:5}
+      .sorting>:not(.pm-ghost){opacity:.3}
+      .pm-slot-main.pm-ghost{position:absolute;top:0;left:0;pointer-events:none;border-radius:8px;box-shadow:var(--sh-float);outline:2px solid var(--ac);cursor:grabbing}
+      .pm-slot-cell[data-dragover]{outline:2px solid var(--ac)}
+      .pm-check-wall{position:absolute;top:5px;left:5px;width:16px;height:16px;cursor:pointer;accent-color:var(--ac);margin:0;box-shadow:0 1px 4px #0006}
+      [data-wall-start]:disabled{opacity:.5;cursor:default}
+      select[data-pref-select=wallSeconds] option{color:var(--fg);background:var(--card)}
       .pm-slot-empty,.pm-slot-ph{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:9.5px;color:var(--ter)}
       .pm-slot-num{
         position:absolute;left:4px;bottom:3px;padding:1px 4px;border-radius:4px;
@@ -3334,6 +3378,10 @@
       if (Number.isFinite(Number(res.panelOpacity))) {
         host.style.setProperty('--panel-op', `${Math.round(Number(res.panelOpacity))}%`);
       }
+      host.toggleAttribute('data-dock-bg', prefs.dockOpacity != null);
+      host.toggleAttribute('data-dock-blur', prefs.dockBlur != null);
+      host.style.setProperty('--dock-op', (prefs.dockOpacity ?? 82) + '%');
+      host.style.setProperty('--dock-blur', prefs.dockBlur ? 'blur(' + prefs.dockBlur + 'px)' : 'none');
       optics?.setThemeMode(isLight, palette?.accent, res.chromaSync, res.useThemeChroma);
       stage?.setThemeMode(isLight, palette?.accent, res.chromaSync, res.useThemeChroma);
     };
@@ -3347,6 +3395,10 @@
       },
       onWallpaperRestored: info => {
         if (info?.res) syncThemeVisuals(info.res);
+        if (info?.ok && info.slot && prefs.wallpaper === 'custom') {
+          prefs.wallSlot = info.slot;
+          if (prefs.wallRun) savePrefs(true, true);
+        }
         if (info && !info.ok && prefs.wallpaper === 'custom' && hostPrefsSynced && wallIndexReady && !hostWallSlots.some(s => s.slot === prefs.wallSlot)) {
           prefs = sanitizePrefs({ ...prefs, wallpaper: 'off' });
           savePrefs(false, true);
@@ -3629,9 +3681,9 @@
         savePrefs();
       },
       onOrbClick: info => {
-        const phaseTxt = info?.phase === 'generating' ? `流式生成中 · ${(info.speed || 0).toFixed(1)} tok/s`
-          : info?.phase === 'tool' ? '正在执行本地工具'
-          : info?.phase === 'thinking' ? '深度推理规划中'
+        const phaseTxt = info?.phase === 'generating' ? `正在生成回复 · ${(info.speed || 0).toFixed(1)} tok/s`
+          : info?.phase === 'tool' ? '正在执行操作'
+          : info?.phase === 'thinking' ? '正在思考'
           : info?.phase === 'waiting' ? '等待你的操作确认'
           : `系统就绪 · 上下文 ${info?.ctxPct || 0}%`;
         showToast({ icon: 'pulse', tone: 'info', text: phaseTxt });
@@ -3647,6 +3699,11 @@
       shadowRoot: shadow,
       getPrefs: () => prefs,
       updatePrefs: patch => {
+        if (patch.localLook) {
+          const look = surface.localLook();
+          if (!look || patch.localLook.version !== look.version) return;
+          patch = { wallLooks: { ...prefs.wallLooks, [surface.wallSlot]: patch.localLook } };
+        }
         const prevTheme = prefs.theme;
         const prevAccent = prefs.accent;
         const prevChroma = prefs.chromaSync;
@@ -3667,23 +3724,27 @@
       onUploadWallpaper: async (file, slotIdx = 1) => {
         const res = await surface.setWallpaperSlot(slotIdx || prefs.wallSlot || 1, file);
         if (res?.ok) {
-          prefs = sanitizePrefs({ ...prefs, wallpaper: 'custom', wallSlot: res.slot || 1, wallVersions: { ...prefs.wallVersions, [res.slot]: res.version } });
+          delete prefs.wallLooks[res.slot];
+          prefs = sanitizePrefs({ ...prefs, wallpaper: 'custom', wallRun: prefs.wallRun && prefs.wallChecks.includes(res.slot), wallSlot: res.slot || 1, wallVersions: { ...prefs.wallVersions, [res.slot]: res.version } });
           savePrefs();
+          applyAll();
         }
         return res;
       },
       onActivateWallpaperSlot: async slotIdx => {
         const res = await surface.activateWallpaperSlot(slotIdx, true);
         if (res?.ok) {
-          prefs = sanitizePrefs({ ...prefs, wallpaper: 'custom', wallSlot: res.slot });
+          prefs = sanitizePrefs({ ...prefs, wallpaper: 'custom', wallRun: prefs.wallRun && prefs.wallChecks.includes(res.slot), wallSlot: res.slot });
           savePrefs();
+          applyAll();
         }
         return res;
       },
       onDeleteWallpaperSlot: async slotIdx => {
         const res = await surface.deleteWallpaperSlot(slotIdx);
         if (!res?.ok) return res;
-        const patch = { wallVersions: { ...prefs.wallVersions } };
+        const patch = { wallOrder: [...prefs.wallOrder.filter(i => i !== slotIdx),slotIdx], wallChecks: prefs.wallChecks.filter(i => i !== slotIdx), wallVersions: { ...prefs.wallVersions }, wallLooks: { ...prefs.wallLooks } };
+        delete patch.wallLooks[slotIdx];
         delete patch.wallVersions[slotIdx];
         if (prefs.wallSlotDark === slotIdx) patch.wallSlotDark = 0;
         if (prefs.wallSlotLight === slotIdx) patch.wallSlotLight = 0;
@@ -3691,13 +3752,14 @@
         else patch.wallSlot = surface.wallSlot;
         prefs = sanitizePrefs({ ...prefs, ...patch });
         savePrefs();
+        applyAll();
         return res;
       },
       onRestoreWallBackup: slot => {
         const source = hostWallSlots.find(s => s.slot === slot && s.backupVersion);
         if (!source) return '备份已变更，请重新打开暗房';
         const occupied = new Set([...surface.getWallpaperSlots(), ...hostWallSlots.filter(s => !s.backupOnly)].map(s => s.slot));
-        const target = [1,2,3,4,5,6].find(i => i !== slot && !occupied.has(i));
+        const target = prefs.wallOrder.find(i => i !== slot && !occupied.has(i));
         if (!target) return '没有其他空槽，请先腾出一个位置';
         const reqId = wallVersion();
         restoreRequest = { reqId, target, slot, backupVersion: source.backupVersion };
@@ -3705,7 +3767,7 @@
           restoreRequest = null;
           return '未连接本机守护进程';
         }
-        return `正在将旧备份复制到 0${target} 槽…`;
+        return `正在将旧备份复制到空槽…`;
       },
       onToggleWallVideo: () => surface.toggleWallVideoPaused(),
       getWallpaperSlots: () => surface.getWallpaperSlots(),
@@ -3721,6 +3783,7 @@
       onNotify: payload => showToast(payload),
       onSaveExportFile: requestHostExport,
       getSurfaceState: () => ({
+        localLook: surface.localLook(),
         effectiveTheme: surface.resolveEffectiveTheme(),
         localName: surface.localName,
         localVideo: Boolean(surface.localVideo),
@@ -3941,7 +4004,7 @@
       if (h.overall === 'healthy' && h.okCount === h.totalCount) {
         try { localStorage.setItem(UPGRADE_VER_KEY, ver); } catch {}
         modal?.setUpgradeAlert?.(null);
-        showToast({ icon: 'shield', tone: 'ok', text: `Codex 已更新至 ${ver} · ${h.okCount}/${h.totalCount} 锚点兼容正常`, duration: 3600 });
+        showToast({ icon: 'shield', tone: 'ok', text: `Codex 已更新至 ${ver} · ${h.okCount}/${h.totalCount} 项界面检查通过`, duration: 3600 });
         return { audited: true, healthy: true, health: h };
       }
       if (pass === 1) {
@@ -3950,15 +4013,15 @@
         return { pendingRetry: true, health: h };
       }
       try { localStorage.setItem(UPGRADE_VER_KEY, ver); } catch {}
-      const missing = Object.entries(h.anchors).filter(([, v]) => !v.ok).map(([k]) => k).join(', ');
+      const missing = Object.entries(h.anchors).filter(([, v]) => !v.ok).map(([k]) => ({composer:'输入框',editor:'编辑区',sidebar:'侧栏入口',transcript:'消息列表',rightPane:'右侧面板',nativeCtxSlot:'上下文图标'})[k] || '界面控件').join('、');
       const alertInfo = { version: ver, okCount: h.okCount, totalCount: h.totalCount, overall: h.overall, missing };
       modal?.setUpgradeAlert?.(alertInfo);
-      showToast({ icon: 'alert', tone: 'warn', text: `Codex ${ver} 检测到 ${h.totalCount - h.okCount} 项锚点降级，可在星台复制诊断`, duration: 4800 });
+      showToast({ icon: 'alert', tone: 'warn', text: `Codex ${ver} 检测到 ${h.totalCount - h.okCount} 项界面未识别，可在星台复制诊断`, duration: 4800 });
       emitBackgroundAlert({
         kind: 'upgrade-degraded',
         level: 'warning',
-        title: `Codex ${ver} 宿主机兼容提醒`,
-        body: `检测到 ${h.okCount}/${h.totalCount} 锚点正常（缺失: ${missing || 'selector-fallback'}），请在 Pulse 星台一键复制脱敏诊断。`
+        title: `Codex ${ver} 界面兼容性提醒`,
+        body: `检测到 ${h.okCount}/${h.totalCount} 项界面正常（未识别 ${missing || '部分控件'}），请在 Pulse 星台一键复制脱敏诊断。`
       });
       return { audited: true, healthy: false, health: h, alertInfo };
     }
@@ -4442,8 +4505,11 @@
       const activeRows = nav.querySelectorAll(
         '[data-app-action-sidebar-thread-active="true"], [data-app-action-sidebar-thread-selected="true"], [aria-current="page"][data-sidebar-archive-thread-id], [aria-current="page"][data-app-action-sidebar-thread-id]'
       );
-      if (activeRows.length > 1) return null;
-      const activeRow = activeRows[0] || nav.querySelector('[aria-current="page"]')?.closest?.('[data-sidebar-archive-thread-id], [data-app-action-sidebar-thread-id]');
+      // A collapsed project can retain its previous selected row under aria-hidden.
+      const candidates = activeRows.length > 1 ? [...activeRows].filter(r =>
+        !r.closest('[aria-hidden="true"],[hidden],[inert]') && r.getClientRects().length) : activeRows;
+      if (activeRows.length > 1 && candidates.length !== 1) return null;
+      const activeRow = candidates[0] || nav.querySelector('[aria-current="page"]')?.closest?.('[data-sidebar-archive-thread-id], [data-app-action-sidebar-thread-id]');
       if (activeRow) {
         const rawId = activeRow.getAttribute('data-sidebar-archive-thread-id')
           || activeRow.getAttribute('data-app-action-sidebar-thread-id')
@@ -4893,16 +4959,19 @@
         bubbleTint: prefs.bubbleTint,
         wallpaper: prefs.wallpaper,
         wallBlur: prefs.wallBlur,
+        wallLooks: prefs.wallLooks,
         wallDim: prefs.wallDim,
         convScrim: prefs.convScrim,
         panelOpacity: prefs.panelOpacity ?? 82,
+        inputOpacity: prefs.inputOpacity ?? null, inputBlur: prefs.inputBlur ?? null,
+        wallRun: prefs.wallRun, wallShuffle: prefs.wallShuffle, wallSeconds: prefs.wallSeconds, wallChecks: prefs.wallChecks,
         wallSpeed: prefs.wallSpeed ?? 45,
         wallInteract: prefs.wallInteract ?? 45,
         wallQuality: prefs.wallQuality || 'balanced',
         wallTintByAccent: Boolean(prefs.wallTintByAccent),
         wallSlot: prefs.wallSlot,
-        wallSlotDark: prefs.wallSlotDark,
-        wallSlotLight: prefs.wallSlotLight,
+        wallSlotDark: prefs.themeWall ? prefs.wallSlotDark : 0,
+        wallSlotLight: prefs.themeWall ? prefs.wallSlotLight : 0,
         fpsCap: prefs.fpsCap ?? 60
       });
       syncThemeVisuals(surfRes);
@@ -5250,7 +5319,7 @@
           } else if (m.attributeName === 'data-app-action-sidebar-thread-active' || m.attributeName === 'data-app-action-sidebar-thread-selected' || m.attributeName === 'data-sidebar-archive-thread-id' || m.attributeName === 'data-app-action-sidebar-thread-id' || m.attributeName === 'data-app-action-sidebar-project-label') {
             needUiThread = true;
             needSbSync = true;
-          } else if (m.attributeName === 'data-app-action-sidebar-project-collapsed' || (m.attributeName === 'aria-expanded' && t?.matches?.('[data-app-action-sidebar-project-row],[data-app-action-sidebar-section-toggle]'))) {
+          } else if (m.attributeName === 'data-sidebar-indicator' || m.attributeName === 'data-app-action-sidebar-project-collapsed' || (m.attributeName === 'aria-expanded' && t?.matches?.('[data-app-action-sidebar-project-row],[data-app-action-sidebar-section-toggle]'))) {
             needSbSync = true;
           } else if (m.attributeName === 'aria-expanded') {
             continue;
@@ -5415,7 +5484,7 @@
       }
     }
     const mo = new MutationObserver(onBodyMutations);
-    mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'inert', 'aria-pressed', 'aria-current', 'aria-hidden', 'aria-selected', 'aria-expanded', 'data-state', 'data-tab-id', 'data-work-side-chat', 'data-side-chat', 'data-turn-id', 'data-response-id', 'data-message-id', 'data-turn-index', 'data-virtualized-turn', 'data-app-action-sidebar-thread-active', 'data-app-action-sidebar-thread-selected', 'data-sidebar-archive-thread-id', 'data-app-action-sidebar-thread-id', 'data-app-action-sidebar-project-label', 'data-app-action-sidebar-project-collapsed'] });
+    mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'inert', 'aria-pressed', 'aria-current', 'aria-hidden', 'aria-selected', 'aria-expanded', 'data-state', 'data-tab-id', 'data-work-side-chat', 'data-side-chat', 'data-turn-id', 'data-response-id', 'data-message-id', 'data-turn-index', 'data-virtualized-turn', 'data-app-action-sidebar-thread-active', 'data-app-action-sidebar-thread-selected', 'data-sidebar-archive-thread-id', 'data-app-action-sidebar-thread-id', 'data-app-action-sidebar-project-label', 'data-app-action-sidebar-project-collapsed', 'data-sidebar-indicator'] });
     document.querySelectorAll(bubbleSel).forEach(watchBubble);
     document.addEventListener('click', onHostClickSync, true);
     document.addEventListener('transitionrun', onLayoutTransition, true);
@@ -5672,7 +5741,7 @@
             onAction: () => sendHostCommand({ type: 'revealExportFile', path: evt.path })
           });
         } else {
-          showToast({ icon: 'alert', tone: 'warn', text: `导出保存失败：${evt.error || '请检查目录权限'}`, duration: 3600 });
+          showToast({ icon: 'alert', tone: 'warn', text: `导出保存失败：${window.__CodexPulseOptics.readFailure(evt.error, '请检查保存目录是否可写')}`, duration: 3600 });
         }
       } else if (evt.type === 'hostPrefs' && evt.data && typeof evt.data === 'object') {
         hostPrefsSynced = true;
@@ -5714,7 +5783,7 @@
           if (modal?.isOpen && modal.activeNav === 'atelier') modal.render();
         });
       } else if (evt.type === 'wallSyncFailed') {
-        showToast({ tone: 'warn', text: '壁纸镜像同步失败，请保留原文件' });
+        showToast({ tone: 'warn', text: '壁纸已保存在当前窗口，备份同步失败，请保留原文件' });
       } else if (evt.type === 'hostWallpaperSlot') {
         const meta = hostWallSlots.find(s => s.slot === evt.slot);
         if (!evt.backupVersion) pendingWalls.delete(evt.slot);
@@ -5730,7 +5799,7 @@
               savePrefs();
               sendHostCommand({ type: 'saveWallpaperSlot', onlyIfEmpty: true, slot: rec.slot, version: rec.version, name: rec.name, mime: rec.mime, thumb: rec.thumb, dataUrl: rec.dataUrl });
             }
-            modal.wallNotice = res?.ok ? `旧备份已复制到 0${rec.slot} 槽，当前壁纸未切换` : '找回失败，请检查备份和空槽后重试';
+            modal.wallNotice = res?.ok ? `旧备份已复制到空槽，当前壁纸未切换` : '找回失败，请检查备份和空槽后重试';
             if (modal.isOpen) modal.render();
           });
         } else if ((!meta && !wallIndexReady) || (meta && canMirror(meta) && (!meta.version || meta.version === evt.version))) {
@@ -5825,7 +5894,7 @@
       setTactileSound: on => { prefs = sanitizePrefs({ ...prefs, tactileSound: Boolean(on) }); savePrefs(); applyAll(); if (modal.isOpen && modal.activeNav === 'atelier') modal.render(); },
       setBubbleMode: m => { prefs = sanitizePrefs({ ...prefs, bubbleMode: m, showBubbles: m !== 'quiet' }); savePrefs(); applyAll(); if (modal.isOpen && modal.activeNav === 'companions') modal.render(); },
       setPetTint: tint => { prefs = sanitizePrefs({ ...prefs, petTint: tint }); savePrefs(); applyAll(); if (modal.isOpen && modal.activeNav === 'companions') modal.render(); },
-      applyScenePreset: id => { const sc = SCENE_PRESETS?.[id]; if (!sc?.patch) return false; prefs = sanitizePrefs({ ...prefs, ...sc.patch }); savePrefs(); applyAll(); if (modal.isOpen) modal.render(); return true; },
+      applyScenePreset: id => { const sc = SCENE_PRESETS?.[id]; if (!sc?.patch) return false; prefs = sanitizePrefs({ ...prefs, ...sc.patch, ...(!prefs.themeWall ? { wallpaper: prefs.wallpaper } : {}) }); savePrefs(); applyAll(); if (modal.isOpen) modal.render(); return true; },
       expandPromptTemplate: text => enhancer.expandPromptTemplate(text),
       toggleBookmark: idx => enhancer.toggleBookmark(idx),
       exportConversationMarkdown: () => enhancer.exportConversationMarkdown(),
