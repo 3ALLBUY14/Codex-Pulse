@@ -1105,8 +1105,11 @@
       document.addEventListener('keydown', this._onPalKeyCapture, true);
 
       qPill.addEventListener('pointerdown', e => {
-        // Prevent selection collapse before click handler runs
+        // Keep the range and the native half of the joined menu until click.
+        // Otherwise the host treats the shadow button as an outside press and
+        // removes its row, shifting both actions out from under the pointer.
         e.preventDefault();
+        if (e.button === 0 && e.target.closest('button[data-sq]')) e.stopPropagation();
       });
       qPill.addEventListener('click', e => {
         const b = e.target.closest('button[data-sq]');
@@ -5708,6 +5711,28 @@
       try { sel.setBaseAndExtent(an, ao, fn, fo); return true; } catch { return false; }
     }
 
+    _applyGrillEdit(ed, snap, shiftMode, text) {
+      // The native edit can replace the first quote node. Carry its existing
+      // fold across that edit only when the shifted position and text match.
+      const first = this.parseQuoteBlocks(ed)[0];
+      const restore = first?.bodyInSep
+        ? { bodyInSep: true, startIdx: first.startIdx + shiftMode, sig: shortHash(first.rawQuote) }
+        : null;
+      const ok = shiftMode < 0 ? document.execCommand?.('delete', false)
+        : document.execCommand?.('insertText', false, text);
+      if (!ok) return false;
+
+      // Focus may have moved to another editor or a quote dialog.
+      const covered = this._foldedDraftEls(ed, this.parseQuoteBlocks(ed, restore));
+      const sel = window.getSelection();
+      if (sel && !(this._restoreBodySel(ed, snap, shiftMode) && sel.anchorNode !== ed &&
+          sel.focusNode !== ed && !this._selectionOverlapsEls(ed, covered))) {
+        const body = Array.from(ed.children).find(el => !covered.has(el));
+        if (body) sel.collapse(body, 0);
+      }
+      return true;
+    }
+
     _parseGrillHead(ed) {
       if (!ed || !ed.isConnected || ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT') return null;
       const kids = ed.children;
@@ -5806,13 +5831,9 @@
         const r = document.createRange();
         r.selectNodeContents(p0);
         sel.removeAllRanges(); sel.addRange(r);
-        const ok = Boolean(document.execCommand?.('insertText', false, m.text));
+        const ok = this._applyGrillEdit(ed, prevSel, 0, m.text);
         if (ok) {
           st.modeIdx = modeIdx;
-          if (!this._restoreBodySel(ed, prevSel)) {
-            const nextP = ed.children[1];
-            if (nextP) { const cr = document.createRange(); cr.setStart(nextP, 0); cr.collapse(true); sel.removeAllRanges(); sel.addRange(cr); }
-          }
           this._syncGrillPopUi(modeIdx);
           this.syncQuoteCapsules();
           this.grillPopEl.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
@@ -5845,11 +5866,7 @@
         if (afterEl) { r.setStart(kids[0], 0); r.setEnd(afterEl, 0); }
         else r.selectNodeContents(kids[0]);
         sel.removeAllRanges(); sel.addRange(r);
-        const ok = Boolean(document.execCommand?.('delete', false));
-        if (ok && !this._restoreBodySel(ed, prevSel, -1) && ed.firstElementChild) {
-          const cr = document.createRange(); cr.setStart(ed.firstElementChild, 0); cr.collapse(true);
-          sel.removeAllRanges(); sel.addRange(cr);
-        }
+        const ok = this._applyGrillEdit(ed, prevSel, -1);
         this.syncQuoteCapsules();
         return ok;
       } finally { this._suppressGrill = false; }
@@ -5879,14 +5896,8 @@
         const r = document.createRange();
         r.setStart(first, 0); r.collapse(true);
         sel.removeAllRanges(); sel.addRange(r);
-        const ok = Boolean(document.execCommand?.('insertText', false, m.text + '\n'));
-        if (ok) {
-          if (!this._restoreBodySel(ed, prevSel, 1) && ed.children[1]) {
-            const cr = document.createRange(); cr.setStart(ed.children[1], 0); cr.collapse(true);
-            sel.removeAllRanges(); sel.addRange(cr);
-          }
-          this.syncQuoteCapsules();
-        }
+        const ok = this._applyGrillEdit(ed, prevSel, 1, m.text + '\n');
+        if (ok) this.syncQuoteCapsules();
         return ok;
       } finally { this._suppressGrill = false; }
     }
@@ -7382,8 +7393,15 @@
       return blocks.find(b => b.startIdx === st.startIdx && b.endIdx === st.endIdx && b.rawQuote === st.rawQuote) || null;
     }
 
+    _foldedDraftEls(ed, blocks) {
+      // Match _setQuoteSlotRule. A final empty separator doubles as the typing line.
+      const covered = new Set(blocks.flatMap(b => b.hasFollow ? [...b.quoteEls, b.sepEl] : b.quoteEls));
+      if (this._parseGrillHead(ed)) covered.add(ed.firstElementChild);
+      return covered;
+    }
+
     _quoteCaretTarget(ed, blocks, prefer) {
-      const covered = new Set(blocks.flatMap(b => b.bodyInSep ? b.quoteEls : [...b.quoteEls, b.sepEl]));
+      const covered = this._foldedDraftEls(ed, blocks);
       if (prefer && !covered.has(prefer)) return prefer;
       const body = Array.from(ed.children).filter(el => !covered.has(el));
       return body.find(el => el.textContent.trim()) || body[0] || blocks.at(-1)?.sepEl;
@@ -7507,12 +7525,10 @@
       // Keep caret on the exact target body paragraph (fallback by index if execCommand rebuilt it) without entering folded quote or hidden grill head
       try {
         const remBlocks = this.parseQuoteBlocks(ed);
-        const gh = this._parseGrillHead(ed);
         const prefNode = (preferEl?.isConnected && ed.contains(preferEl))
           ? preferEl
           : (preferIdx >= 0 && ed.children[preferIdx] ? ed.children[preferIdx] : null);
-        let safeP = this._quoteCaretTarget(ed, remBlocks, prefNode);
-        if (safeP && gh && safeP === gh.quoteEls[0]) safeP = ed.children[1] || safeP;
+        const safeP = this._quoteCaretTarget(ed, remBlocks, prefNode);
         const sel = window.getSelection?.();
         if (sel && safeP) {
           const cr = document.createRange();
