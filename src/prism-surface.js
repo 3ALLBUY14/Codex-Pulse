@@ -8,14 +8,18 @@
 
   const MAX_WALL_SLOTS = 21;
   const wallIds = Array.from({ length: MAX_WALL_SLOTS }, (_, i) => i + 1);
-  function wallLook(raw, version = '') {
-    const v = raw?.version === version ? raw : {};
+  function sharedWallLook(raw) {
+    const v = raw && typeof raw === 'object' ? raw : {};
     return {
-      version, fit: ['contain', 'scale-down'].includes(v.fit) ? v.fit : 'cover',
+      fit: ['contain', 'scale-down'].includes(v.fit) ? v.fit : 'cover',
       wallBlur: Math.round(clamp(v.wallBlur ?? 0, 0, 32)),
       wallDim: Math.round(clamp(v.wallDim ?? 0, 0, 80)),
       convScrim: Math.round(clamp(v.convScrim ?? 20, 0, 100))
     };
+  }
+  function wallLook(raw, version = '') {
+    const v = raw?.version === version ? raw : {};
+    return { version, ...sharedWallLook(v) };
   }
 
   function makeWallpaperThumb(file) {
@@ -525,14 +529,14 @@
 
   const PRESET_GRADIENTS = {
     off: { name: '纯净哑光', css: '' },
-    auto: { name: '主题暗角', css: '', previewCss: 'radial-gradient(ellipse 72% 58% at 50% 6%,rgba(164,178,220,0.34),transparent 62%),linear-gradient(160deg,#0c0d13,#181922 55%,#0e0f15)' },
-    starfield: { name: '静谧冷雾', css: 'radial-gradient(ellipse 68% 52% at 78% 12%,rgba(124,140,248,0.30),transparent 58%),radial-gradient(ellipse 62% 54% at 18% 86%,rgba(56,189,248,0.22),transparent 60%),linear-gradient(160deg,#090a10,#111320 55%,#0c0d14)' },
-    glacier: { name: '深海冰露', css: 'radial-gradient(ellipse 68% 54% at 76% 12%,rgba(103,199,232,0.28),transparent 58%),radial-gradient(ellipse 62% 52% at 20% 86%,rgba(56,189,248,0.18),transparent 60%),linear-gradient(160deg,#070c12,#0e1824 55%,#0a1018)' },
-    pine: { name: '松烟林岚', css: 'radial-gradient(ellipse 68% 52% at 76% 14%,rgba(94,234,212,0.25),transparent 58%),radial-gradient(ellipse 60% 54% at 20% 84%,rgba(52,211,153,0.16),transparent 60%),linear-gradient(160deg,#070d0b,#101c17 55%,#0a120f)' },
-    amber: { name: '琥珀鎏金', css: 'radial-gradient(ellipse 66% 52% at 74% 14%,rgba(229,169,60,0.26),transparent 58%),radial-gradient(ellipse 60% 52% at 22% 86%,rgba(180,122,42,0.18),transparent 60%),linear-gradient(160deg,#0f0c08,#1c160d 55%,#120e09)' },
-    vinyl: { name: '暖岩微岚', css: 'radial-gradient(ellipse 66% 52% at 76% 14%,rgba(229,165,98,0.28),transparent 58%),radial-gradient(ellipse 60% 52% at 20% 86%,rgba(192,132,92,0.20),transparent 60%),linear-gradient(160deg,#0e0c0a,#191512 55%,#120f0d)' },
-    mist: { name: '暮紫微光', css: 'radial-gradient(ellipse 68% 52% at 76% 14%,rgba(183,148,244,0.30),transparent 56%),radial-gradient(ellipse 62% 54% at 18% 82%,rgba(125,211,252,0.22),transparent 60%),linear-gradient(160deg,#0b0a12,#161322 55%,#100e18)' },
-    rose: { name: '星玫夜霭', css: 'radial-gradient(ellipse 68% 52% at 76% 14%,rgba(240,140,164,0.27),transparent 58%),radial-gradient(ellipse 60% 52% at 20% 86%,rgba(183,148,244,0.18),transparent 60%),linear-gradient(160deg,#10090d,#1c1118 55%,#120b10)' }
+    auto: { name: '主题暗角', css: '', previewCss: 'radial-gradient(ellipse 72% 58% at 50% 6%,rgba(164,178,220,0.34),transparent 62%),linear-gradient(160deg,#0c0d13,#181922 55%,#0e0f15)', lightPreviewCss: 'radial-gradient(ellipse 72% 60% at 50% 6%,rgba(148,163,196,0.28),transparent 64%),linear-gradient(160deg,#f5f6f9,#ebeef4 55%,#f3f1ed)' },
+    starfield: { name: '静谧冷雾', css: 'radial-gradient(ellipse 68% 52% at 78% 12%,rgba(124,140,248,0.30),transparent 58%),radial-gradient(ellipse 62% 54% at 18% 86%,rgba(56,189,248,0.22),transparent 60%),linear-gradient(160deg,#090a10,#111320 55%,#0c0d14)', lightCss: 'radial-gradient(ellipse 68% 54% at 78% 12%,rgba(140,164,238,0.34),transparent 60%),radial-gradient(ellipse 62% 54% at 18% 86%,rgba(125,204,236,0.28),transparent 62%),linear-gradient(160deg,#f2f5fb,#e8eef8 55%,#eef4fa)' },
+    glacier: { name: '深海冰露', css: 'radial-gradient(ellipse 68% 54% at 76% 12%,rgba(103,199,232,0.28),transparent 58%),radial-gradient(ellipse 62% 52% at 20% 86%,rgba(56,189,248,0.18),transparent 60%),linear-gradient(160deg,#070c12,#0e1824 55%,#0a1018)', lightCss: 'radial-gradient(ellipse 68% 54% at 76% 12%,rgba(116,204,232,0.34),transparent 60%),radial-gradient(ellipse 62% 54% at 20% 86%,rgba(142,216,238,0.28),transparent 62%),linear-gradient(160deg,#eff7fa,#e2f0f6 55%,#edf6f8)' },
+    pine: { name: '松烟林岚', css: 'radial-gradient(ellipse 68% 52% at 76% 14%,rgba(94,234,212,0.25),transparent 58%),radial-gradient(ellipse 60% 54% at 20% 84%,rgba(52,211,153,0.16),transparent 60%),linear-gradient(160deg,#070d0b,#101c17 55%,#0a120f)', lightCss: 'radial-gradient(ellipse 68% 52% at 76% 14%,rgba(112,214,186,0.30),transparent 60%),radial-gradient(ellipse 60% 54% at 20% 84%,rgba(154,224,188,0.26),transparent 62%),linear-gradient(160deg,#f0f7f4,#e3efe9 55%,#eef5f1)' },
+    amber: { name: '琥珀鎏金', css: 'radial-gradient(ellipse 66% 52% at 74% 14%,rgba(229,169,60,0.26),transparent 58%),radial-gradient(ellipse 60% 52% at 22% 86%,rgba(180,122,42,0.18),transparent 60%),linear-gradient(160deg,#0f0c08,#1c160d 55%,#120e09)', lightCss: 'radial-gradient(ellipse 66% 52% at 74% 14%,rgba(240,192,118,0.38),transparent 60%),radial-gradient(ellipse 60% 52% at 22% 86%,rgba(224,182,126,0.28),transparent 62%),linear-gradient(160deg,#faf6ee,#f2e9da 55%,#f8f3ea)' },
+    vinyl: { name: '暖岩微岚', css: 'radial-gradient(ellipse 66% 52% at 76% 14%,rgba(229,165,98,0.28),transparent 58%),radial-gradient(ellipse 60% 52% at 20% 86%,rgba(192,132,92,0.20),transparent 60%),linear-gradient(160deg,#0e0c0a,#191512 55%,#120f0d)', lightCss: 'radial-gradient(ellipse 66% 52% at 76% 14%,rgba(232,188,150,0.36),transparent 60%),radial-gradient(ellipse 60% 52% at 20% 86%,rgba(218,176,148,0.26),transparent 62%),linear-gradient(160deg,#f9f4ef,#efe6dc 55%,#f6f0ea)' },
+    mist: { name: '暮紫微光', css: 'radial-gradient(ellipse 68% 52% at 76% 14%,rgba(183,148,244,0.30),transparent 56%),radial-gradient(ellipse 62% 54% at 18% 82%,rgba(125,211,252,0.22),transparent 60%),linear-gradient(160deg,#0b0a12,#161322 55%,#100e18)', lightCss: 'radial-gradient(ellipse 68% 52% at 76% 14%,rgba(194,174,238,0.34),transparent 60%),radial-gradient(ellipse 62% 54% at 18% 82%,rgba(154,208,240,0.26),transparent 62%),linear-gradient(160deg,#f5f3fa,#ece7f6 55%,#f2eff8)' },
+    rose: { name: '星玫夜霭', css: 'radial-gradient(ellipse 68% 52% at 76% 14%,rgba(240,140,164,0.27),transparent 58%),radial-gradient(ellipse 60% 52% at 20% 86%,rgba(183,148,244,0.18),transparent 60%),linear-gradient(160deg,#10090d,#1c1118 55%,#120b10)', lightCss: 'radial-gradient(ellipse 68% 52% at 76% 14%,rgba(242,174,192,0.36),transparent 60%),radial-gradient(ellipse 60% 52% at 20% 86%,rgba(202,178,236,0.24),transparent 62%),linear-gradient(160deg,#fbf4f6,#f4e6eb 55%,#f9f0f3)' }
   };
 
   const SHADER_PACK = window.__CodexPulseShaders || {};
@@ -694,10 +698,11 @@
       this.compact = false;
       this.bubbleTint = true;
       this.wallpaper = 'off';
+      this.localWallLook = sharedWallLook(null);
       this.wallBlur = 14;
       this.wallDim = 32;
       this.convScrim = 82;
-      this.panelOpacity = 82;
+      this.panelOpacity = 74;
       this.wallSpeed = 45;
       this.wallInteract = 45;
       this.wallQuality = 'balanced';
@@ -706,8 +711,20 @@
       this.wallSlotDark = 0;
       this.wallSlotLight = 0;
       this.wallVideoPaused = false;
+      this.titleOpacity = null;
+      this.titleBlur = null;
+      this.sideOpacity = null;
+      this.sideBlur = null;
+      this.inputOpacity = null;
+      this.inputBlur = null;
+      this.popupOpacity = null;
+      this.popupBlur = null;
+      this._lastGlassCtx = null;
       this.wallSlotsMeta = [];
       this.wallWrites = new Map();
+      this._wallOpSeq = 0;
+      this._preload = null;
+      this._plannedNext = null;
       this.fpsCap = 60;
       this.windowVisible = !document.hidden;
       this._lastRimDrawAt = 0;
@@ -929,7 +946,7 @@
       const bd = document.createElement('div');
       bd.id = 'codex-pulse-backdrop';
       bd.setAttribute('aria-hidden', 'true');
-      bd.innerHTML = '<div class="cp-wall-grad"></div><canvas class="cp-wall-scene" hidden aria-hidden="true"></canvas><img class="cp-wall-img" hidden alt=""><video class="cp-wall-vid" muted loop playsinline hidden></video><div class="cp-wall-grain"></div><div class="cp-wall-scrim"></div>';
+      bd.innerHTML = '<div class="cp-wall-grad"></div><canvas class="cp-wall-scene" hidden aria-hidden="true"></canvas><img class="cp-wall-img" hidden alt=""><div class="cp-wall-tracks"><video class="cp-wall-vid" muted loop playsinline hidden></video></div><div class="cp-wall-grain"></div><div class="cp-wall-scrim"></div>';
       document.body.prepend(bd);
       this.backdrop = bd;
       bd.style.setProperty('--cp-original', 1 / window.devicePixelRatio);
@@ -1113,7 +1130,10 @@
       this._motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
       this._onVis = e => {
         if (this.destroyed) return;
-        if (!this.windowVisible || document.hidden) this.endFade?.();
+        if (!this.windowVisible || document.hidden) {
+          this.cancelWallPending();
+          this.endFade?.();
+        }
         if (e?.type === 'change') this.playOnce = false;
         this.syncWallCycle();
         this.syncVideoPlayback();
@@ -1285,19 +1305,56 @@
 
     localLook() {
       return this.wallpaper === 'custom' && this.localUrl
-        ? wallLook(this.wallLooks?.[this.wallSlot], this.localVersion) : null;
+        ? sharedWallLook(this.localWallLook) : null;
+    }
+
+    cancelWallPending() {
+      this._wallOpSeq = (this._wallOpSeq || 0) + 1;
+      clearTimeout(this.cycleTimer);
+      this.cycleTimer = 0;
+      if (this._preload) {
+        const pr = this._preload;
+        this._preload = null;
+        try { pr.abort(); } catch {}
+      }
+      this._plannedNext = null;
+      this.cycleKey = '';
+      if (this.backdrop) {
+        this.backdrop.querySelectorAll('.cp-wall-vid-next').forEach(v => {
+          const u = v.dataset?.blobUrl;
+          try { v.pause(); v.removeAttribute('src'); v.load?.(); } catch {}
+          v.remove();
+          if (u) { try { URL.revokeObjectURL(u); } catch {} }
+        });
+      }
+    }
+
+    ensurePrimaryVideoEl() {
+      const bd = this.backdrop;
+      if (!bd) return null;
+      let v = bd.querySelector('.cp-wall-vid');
+      if (!v) {
+        v = document.createElement('video');
+        v.className = 'cp-wall-vid';
+        v.muted = true;
+        v.playsInline = true;
+        v.hidden = true;
+        bd.querySelector('.cp-wall-tracks').appendChild(v);
+      }
+      return v;
     }
 
     // Keep the last decoded frame above the incoming media, including its own
     // fit and dim settings. Only the top layer fades, so there is no dip to black.
     swapWall(blob) {
+      this.cancelWallPending();
       const url = URL.createObjectURL(blob);
       const bd = this.backdrop;
       const old = bd.querySelector(this.localVideo ? '.cp-wall-vid' : '.cp-wall-img');
-      const w = old.videoWidth || old.naturalWidth, h = old.videoHeight || old.naturalHeight;
+      const w = old && (old.videoWidth || old.naturalWidth), h = old && (old.videoHeight || old.naturalHeight);
       let layer = this.fadeLayer;
       if (this.wallpaper === 'custom' && this.localUrl && this.windowVisible && !document.hidden &&
-          !old.hidden && w && h && (this.localVideo ? old.readyState >= 2 : old.complete)) {
+          old && !old.hidden && w && h && (this.localVideo ? old.readyState >= 2 : old.complete)) {
         try {
           const frame = document.createElement('canvas');
           const ratio = Math.min(1, 4096 / Math.max(w,h));
@@ -1306,12 +1363,14 @@
           frame.getContext('2d').drawImage(old,0,0,frame.width,frame.height);
           const style = getComputedStyle(old);
           for (const k of ['position','inset','width','height','objectFit','filter','zoom']) frame.style[k] = style[k];
-          const dim = document.createElement('div');
-          dim.style.cssText = 'position:absolute;inset:0;background:' + getComputedStyle(bd.querySelector('.cp-wall-scrim')).backgroundColor;
+          // A manual switch freezes a frame outside the shared video filter.
+          if (this.localVideo && style.filter === 'none') {
+            frame.style.filter = getComputedStyle(old.parentElement).filter;
+          }
           layer = document.createElement('div');
           layer.className = 'cp-wall-fade';
           layer.style.cssText = 'position:absolute;inset:0;background:' + getComputedStyle(bd).backgroundColor;
-          layer.append(frame,dim);
+          layer.append(frame);
         } catch {}
       }
       this.endFade?.();
@@ -1325,8 +1384,15 @@
         cancel.abort();
         clearTimeout(timeout);
         layer.getAnimations().forEach(a => a.cancel());
+        const outVids = layer.matches?.('video') ? [layer] : [...(layer.querySelectorAll?.('video') || [])];
+        for (const ov of outVids) {
+          const u = ov.dataset?.blobUrl;
+          try { ov.pause(); ov.removeAttribute('src'); ov.load?.(); } catch {}
+          if (u) { try { URL.revokeObjectURL(u); } catch {} }
+        }
         layer.remove();
         this.fadeLayer = this.endFade = this.startFade = null;
+        this.ensurePrimaryVideoEl();
       };
       const timeout = setTimeout(stop, 8000);
       this.startFade = el => {
@@ -1348,6 +1414,7 @@
 
     async activateWallpaperSlot(slotIdx, manual = false, current = () => true) {
       const slot = Math.max(1, Math.min(MAX_WALL_SLOTS, Math.round(Number(slotIdx) || 1)));
+      if (manual) this.cancelWallPending();
       const request = this.wallRequest = {};
       try {
         const rec = await WallStore.loadSlot(slot);
@@ -1389,8 +1456,9 @@
     }
 
     syncWallCycle() {
-      const vid = this.backdrop?.querySelector('.cp-wall-vid');
-      if (!vid) return;
+      const bd = this.backdrop;
+      const vid = bd?.querySelector('.cp-wall-vid');
+      if (!vid || !bd) return;
       const list = this.wallRun && this.wallpaper === 'custom' && this.localUrl
         ? this.wallChecks.filter(id => this.wallSlotsMeta.some(s => s.slot === id && this.acceptWallVersion(id, s.version))) : [];
       const slot = this.wallSlot;
@@ -1398,45 +1466,321 @@
       if (order !== this.cycleOrder) {
         this.cycleOrder = order;
         this.cycleBag = list.filter(id => id !== slot);
+        this._plannedNext = null;
       }
       const live = list.length > 1 && !document.hidden && this.windowVisible && !this.destroyed;
-      const key = live ? [order, this.localUrl, this.wallSeconds, this.videoHold].join('|') : '';
+      const key = live ? [order, this.localUrl, this.wallSeconds, this.videoHold, Boolean(this._motion?.matches)].join('|') : '';
       if (key === this.cycleKey) return;
+      if (this._preload) {
+        const pr = this._preload;
+        this._preload = null;
+        try { pr.abort(); } catch {}
+      }
       this.cycleKey = key;
       clearTimeout(this.cycleTimer);
+      this.cycleTimer = 0;
       vid.loop = list.length < 2;
-      vid.onended = vid.onerror = null;
+      vid.onended = vid.onerror = vid.ontimeupdate = vid.onloadedmetadata = null;
       if (!live) return;
       let busy = false;
-      const current = () => !this.destroyed && this.cycleKey === key;
-      const next = async () => {
-        if (busy || !current()) return;
-        busy = true;
+      const token = ++this._wallOpSeq;
+      const current = () => !this.destroyed && this.cycleKey === key && this._wallOpSeq === token;
+      const pickTargets = () => {
         const i = list.indexOf(slot);
         const targets = list.slice(i + 1).concat(list.slice(0, Math.max(i, 0)));
         if (this.wallShuffle) {
           this.cycleBag = this.cycleBag.filter(id => id !== slot);
           if (!this.cycleBag.length) this.cycleBag = list.slice();
           const choices = this.cycleBag.filter(id => id !== slot);
-          const id = choices[Math.floor(Math.random() * choices.length)];
-          targets.unshift(...targets.splice(targets.indexOf(id), 1));
+          let id = this._plannedNext;
+          if (!id || !choices.includes(id)) {
+            id = choices[Math.floor(Math.random() * choices.length)];
+            this._plannedNext = id;
+          }
+          if (id && targets.includes(id)) targets.unshift(...targets.splice(targets.indexOf(id), 1));
         }
+        return targets;
+      };
+      const next = async () => {
+        if (busy || !current()) return;
+        busy = true;
+        const targets = pickTargets();
         for (const id of targets) {
           if (!current()) return;
-          if ((await this.activateWallpaperSlot(id, false, current)).ok) return;
+          if ((await this.activateWallpaperSlot(id, false, current)).ok) {
+            this.cycleBag = this.cycleBag.filter(x => x !== id);
+            this._plannedNext = null;
+            return;
+          }
         }
         if (current()) {
           busy = false;
           this.cycleTimer = setTimeout(next, 5000);
         }
       };
-      if (!list.includes(slot)) this.cycleTimer = setTimeout(next, 0);
-      else if (!this.localVideo) this.cycleTimer = setTimeout(next, this.wallSeconds * 1000);
-      else if (!this.videoHold) {
+      if (!list.includes(slot)) { this.cycleTimer = setTimeout(next, 0); return; }
+      if (!this.localVideo) { this.cycleTimer = setTimeout(next, this.wallSeconds * 1000); return; }
+      if (this.videoHold) return;
+      if (this._motion?.matches) {
         vid.onended = next;
         vid.onerror = () => { this.cycleTimer = setTimeout(next, 1500); };
         if (vid.ended || vid.error) this.cycleTimer = setTimeout(next, 0);
+        return;
       }
+
+      // Dynamic overlap crossfade for videos (~1.2s, automatically shortened for short clips)
+      const ac = new AbortController();
+      let ready = null, preparing = false, waitingForReady = false, committed = false;
+      let crossTimer = 0, preloadTimer = 0, retryTimer = 0;
+      const cleanupReady = r => {
+        if (!r) return;
+        if (r.el) {
+          try { r.el.pause(); r.el.removeAttribute('src'); r.el.load?.(); } catch {}
+          r.el.remove();
+        }
+        if (r.url) { try { URL.revokeObjectURL(r.url); } catch {} }
+      };
+      const abort = () => {
+        ac.abort();
+        vid.style.removeProperty('will-change');
+        clearTimeout(crossTimer);
+        clearTimeout(preloadTimer);
+        clearTimeout(retryTimer);
+        if (!committed) {
+          cleanupReady(ready);
+          ready = null;
+        }
+      };
+      this._preload = { abort };
+      const getOverlap = () => {
+        // Re-evaluate when the incoming clip is decoded. A short clip needs
+        // time for its own exit, and the long clip should still play to its end.
+        const d = vid.duration;
+        const incoming = ready?.el?.duration;
+        const limit = Number.isFinite(incoming) && incoming > 0 ? Math.min(d, incoming) : d;
+        return Number.isFinite(limit) && limit > 0 ? Math.max(0.25, Math.min(1.2, limit * 0.35)) : 0.7;
+      };
+      const loadVideoCandidate = (blob, id) => new Promise(resolve => {
+        const u = URL.createObjectURL(blob);
+        const nv = document.createElement('video');
+        nv.className = 'cp-wall-vid-next';
+        nv.muted = true; nv.playsInline = true; nv.preload = 'auto'; nv.loop = false;
+        nv.dataset.blobUrl = u;
+        // Preloading must not expose the next frame through letterboxing.
+        nv.style.opacity = '0';
+        // Warm the composited layer while the candidate is still hidden.
+        // Keep it stable through the promotion and the eventual exit fade.
+        nv.style.willChange = 'opacity';
+        let settled = false;
+        const finish = ok => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(t);
+          if (ok && !ac.signal.aborted && current()) resolve({ kind: 'video', el: nv, url: u });
+          else {
+            try { nv.pause(); nv.removeAttribute('src'); nv.load?.(); } catch {}
+            nv.remove();
+            try { URL.revokeObjectURL(u); } catch {}
+            resolve(null);
+          }
+        };
+        const t = setTimeout(() => finish(false), 6000);
+        const opts = { once: true, signal: ac.signal };
+        nv.addEventListener('error', () => finish(false), opts);
+        nv.addEventListener('loadeddata', () => finish(nv.readyState >= 2), opts);
+        nv.addEventListener('canplay', () => finish(nv.readyState >= 2), opts);
+        ac.signal.addEventListener('abort', () => finish(false), { once: true });
+        nv.src = u;
+        vid.before(nv);
+        if (vid.style.willChange !== 'opacity') vid.style.willChange = 'opacity';
+        if (nv.readyState >= 2) finish(true);
+      });
+      const loadImageCandidate = blob => new Promise(resolve => {
+        const u = URL.createObjectURL(blob);
+        const im = new Image();
+        let settled = false;
+        const finish = ok => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(t);
+          if (ok && !ac.signal.aborted && current()) resolve({ kind: 'image', url: u });
+          else {
+            try { URL.revokeObjectURL(u); } catch {}
+            resolve(null);
+          }
+        };
+        const t = setTimeout(() => finish(false), 6000);
+        ac.signal.addEventListener('abort', () => finish(false), { once: true });
+        im.src = u;
+        if (typeof im.decode === 'function') im.decode().then(() => finish(true), () => finish(false));
+        else { im.onload = () => finish(true); im.onerror = () => finish(false); }
+      });
+      const commitTransition = () => {
+        if (committed || !ready || !current() || this.videoHold || document.hidden || !this.windowVisible) return;
+        // An ended event can beat the previous animation's finish event
+        // (very short media, late first frame or a busy compositor). Keep the
+        // decoded candidate hidden until the outgoing layer has retired.
+        if (this.fadeLayer) {
+          clearTimeout(crossTimer);
+          crossTimer = setTimeout(commitTransition, 40);
+          return;
+        }
+        committed = true;
+        this.wallRequest = null;
+        this._preload = null;
+        clearTimeout(crossTimer);
+        clearTimeout(preloadTimer);
+        clearTimeout(retryTimer);
+        vid.onended = vid.onerror = vid.ontimeupdate = vid.onloadedmetadata = null;
+        const overlapMs = Math.round(getOverlap() * 1000);
+        const oldUrl = this.localUrl;
+        const nextItem = ready;
+        ready = null;
+        const imgEl = bd.querySelector('.cp-wall-img');
+        vid.className = 'cp-wall-fade cp-wall-vid-out';
+        vid.dataset.blobUrl = oldUrl;
+        vid.style.opacity = '1';
+        let layer = vid;
+        const look = this.localLook();
+        // Blur softens the outermost pixels too. Keep the opaque letterbox
+        // outside the filter and move the playing video without restarting it.
+        if (look && look.fit !== 'cover' && look.wallBlur && bd.moveBefore) {
+          layer = document.createElement('div');
+          layer.className = 'cp-wall-fade';
+          layer.style.cssText = 'position:absolute;inset:0;background-color:inherit';
+          vid.before(layer);
+          layer.moveBefore(vid, null);
+          vid.classList.remove('cp-wall-fade');
+        }
+        if (nextItem.kind === 'video') {
+          const nv = nextItem.el;
+          nv.className = 'cp-wall-vid';
+          nv.style.opacity = '1';
+          nv.hidden = false;
+          try { const p = nv.play(); if (p?.catch) p.catch(() => {}); } catch {}
+        } else {
+          if (imgEl) {
+            imgEl.src = nextItem.url;
+            imgEl.hidden = false;
+          }
+          this.ensurePrimaryVideoEl();
+        }
+        this.localUrl = nextItem.url;
+        this.localVersion = nextItem.rec.version || '';
+        this.localVideo = nextItem.kind === 'video';
+        this.localName = String(nextItem.rec.name || `壁纸 ${nextItem.id}`).slice(0, 64);
+        this.wallSlot = nextItem.id;
+        this.cycleBag = this.cycleBag.filter(x => x !== nextItem.id);
+        this._plannedNext = null;
+        this.fadeLayer = layer;
+        const fadeAc = new AbortController();
+        let frameId = null, firstFrameTimer = 0, overlapStarted = false;
+        const cancelFirstFrame = () => {
+          clearTimeout(firstFrameTimer);
+          if (frameId != null) nextItem.el.cancelVideoFrameCallback(frameId);
+          frameId = null;
+        };
+        const stopOut = this.endFade = () => {
+          fadeAc.abort();
+          cancelFirstFrame();
+          clearTimeout(outTimer);
+          layer.getAnimations().forEach(a => a.cancel());
+          const u = vid.dataset?.blobUrl;
+          try { vid.pause(); vid.removeAttribute('src'); vid.load?.(); } catch {}
+          layer.remove();
+          if (u) { try { URL.revokeObjectURL(u); } catch {} }
+          this.fadeLayer = this.endFade = this.startFade = null;
+          this.ensurePrimaryVideoEl();
+        };
+        const outTimer = setTimeout(stopOut, overlapMs + 2500);
+        const startOverlap = () => {
+          if (fadeAc.signal.aborted || overlapStarted) return;
+          overlapStarted = true;
+          cancelFirstFrame();
+          const anim = layer.animate([{ opacity: 1 }, { opacity: 0 }], {
+            // Flatten peak luminance change on normal-length dissolves.
+            // Leave short clips and image transitions on the original timing.
+            duration: overlapMs,
+            easing: nextItem.kind === 'video' && overlapMs >= 700
+              ? 'cubic-bezier(.20,0,.80,1)' : 'ease-in-out',
+            fill: 'forwards'
+          });
+          anim.onfinish = () => { if (!fadeAc.signal.aborted) stopOut(); };
+        };
+        // loadeddata guarantees decoding, not presentation. Keep the old track
+        // opaque until the compositor receives a frame. Occluded videos may
+        // suppress callbacks, so retain a bounded fallback.
+        if (this.localVideo && nextItem.el.requestVideoFrameCallback) {
+          frameId = nextItem.el.requestVideoFrameCallback(startOverlap);
+          firstFrameTimer = setTimeout(startOverlap, 150);
+        } else requestAnimationFrame(startOverlap);
+        // Consecutive videos share the same glass, layout and theme. Don't
+        // rebuild the entire interface or call play() twice at every boundary.
+        let res;
+        if (this.localVideo) this.syncWallCycle();
+        else res = this.apply();
+        this.onWallpaperRestored?.({ ok: true, slot: this.wallSlot, name: this.localName, res });
+      };
+      const prepareNext = async () => {
+        if (preparing || ready || committed || !current()) return;
+        preparing = true;
+        const targets = pickTargets();
+        for (const id of targets) {
+          if (!current() || ac.signal.aborted) return;
+          try {
+            const rec = await WallStore.loadSlot(id);
+            if (!current() || ac.signal.aborted) return;
+            if (!rec || !rec.blob || !this.acceptWallVersion(id, rec.version)) continue;
+            const isVid = String(rec.mime || rec.blob.type || '').startsWith('video/');
+            const loaded = isVid ? await loadVideoCandidate(rec.blob, id) : await loadImageCandidate(rec.blob);
+            if (!current() || ac.signal.aborted) { cleanupReady(loaded); return; }
+            if (loaded) {
+              ready = { ...loaded, id, rec };
+              preparing = false;
+              if (waitingForReady) commitTransition();
+              else maybeCrossfade();
+              return;
+            }
+          } catch {}
+        }
+        preparing = false;
+        if (current() && !ac.signal.aborted) {
+          retryTimer = setTimeout(() => { if (current()) void prepareNext(); }, 5000);
+        }
+      };
+      const maybeCrossfade = () => {
+        if (committed || !current() || this.videoHold || document.hidden || !this.windowVisible) return;
+        const dur = vid.duration;
+        const overlap = getOverlap();
+        if (Number.isFinite(dur) && dur > 0) {
+          const remain = dur - vid.currentTime;
+          const preloadLead = Math.min(dur * 0.65, overlap + 1.1);
+          if (remain <= preloadLead && !preparing && !ready) void prepareNext();
+          if (ready && (vid.ended || remain <= overlap + 0.06)) { commitTransition(); return; }
+          if (!vid.ended && remain > overlap + 0.06) {
+            clearTimeout(crossTimer);
+            crossTimer = setTimeout(maybeCrossfade, Math.max(40, Math.round((remain - overlap) * 1000)));
+          }
+          if (!vid.ended && !preparing && !ready && remain > preloadLead) {
+            clearTimeout(preloadTimer);
+            preloadTimer = setTimeout(() => { if (current()) void prepareNext(); }, Math.max(40, Math.round((remain - preloadLead) * 1000)));
+          }
+        }
+      };
+      vid.onloadedmetadata = maybeCrossfade;
+      vid.ontimeupdate = maybeCrossfade;
+      vid.onended = () => {
+        if (!current()) return;
+        if (ready) commitTransition();
+        else { waitingForReady = true; void prepareNext(); }
+      };
+      vid.onerror = () => {
+        if (!current()) return;
+        retryTimer = setTimeout(() => { if (current()) void next(); }, 1500);
+      };
+      if (vid.ended) { waitingForReady = true; void prepareNext(); }
+      else if (vid.error) retryTimer = setTimeout(() => { if (current()) void next(); }, 1500);
+      else maybeCrossfade();
     }
 
     syncVideoPlayback() {
@@ -1444,19 +1788,25 @@
       if (!vidEl) return;
       const activeVid = !this.destroyed && this.wallpaper === 'custom' && this.localVideo && !vidEl.hidden;
       const shouldPause = !activeVid || this.videoHold || document.hidden || !this.windowVisible;
-      if (shouldPause) { try { vidEl.pause(); } catch {} }
+      if (shouldPause) {
+        try { vidEl.pause(); } catch {}
+        this.backdrop?.querySelectorAll('.cp-wall-vid-out').forEach(ov => { try { ov.pause(); } catch {} });
+      }
       else { try { const p = vidEl.play(); if (p?.catch) p.catch(() => {}); } catch {} }
     }
 
     toggleWallVideoPaused() {
       this.wallVideoPaused = !this.videoHold;
       this.playOnce = !this.wallVideoPaused && this._motion?.matches;
+      if (this.videoHold) this.endFade?.();
       this.syncWallCycle();
       this.syncVideoPlayback();
       return this.videoHold;
     }
 
     clearLocalWallpaper(fallback = 'off') {
+      this.cancelWallPending();
+      this.endFade?.();
       if (this.localUrl) URL.revokeObjectURL(this.localUrl);
       this.localUrl = '';
       this.localVersion = '';
@@ -1516,8 +1866,10 @@
       if (cfg.wallpaper && cfg.wallpaper !== prevWall) {
         this.playOnce = false;
         this.wallRequest = null;
+        this.cancelWallPending();
+        if (cfg.wallpaper !== 'custom') this.endFade?.();
       }
-      for (const k of ['theme', 'autoTheme', 'darkTheme', 'lightTheme', 'accent', 'chromaSync', 'radiusTier', 'codeFont', 'ligatures', 'fontScale', 'readingWidth', 'focusMode', 'customCss', 'sidebarBeam', 'rimTone', 'busyRim', 'rimBrightness', 'rimSpeed', 'horizonGlow', 'compact', 'bubbleTint', 'wallpaper', 'wallLooks', 'wallBlur', 'wallDim', 'convScrim', 'panelOpacity', 'wallSpeed', 'wallInteract', 'wallQuality', 'wallTintByAccent', 'wallSlot', 'wallSlotDark', 'wallSlotLight', 'wallVideoPaused', 'fpsCap', 'inputOpacity', 'inputBlur', 'wallRun', 'wallSeconds', 'wallChecks', 'wallShuffle']) {
+      for (const k of ['theme', 'autoTheme', 'darkTheme', 'lightTheme', 'accent', 'chromaSync', 'radiusTier', 'codeFont', 'ligatures', 'fontScale', 'readingWidth', 'focusMode', 'customCss', 'sidebarBeam', 'rimTone', 'busyRim', 'rimBrightness', 'rimSpeed', 'horizonGlow', 'compact', 'bubbleTint', 'wallpaper', 'wallLooks', 'localWallLook', 'wallBlur', 'wallDim', 'convScrim', 'panelOpacity', 'wallSpeed', 'wallInteract', 'wallQuality', 'wallTintByAccent', 'wallSlot', 'wallSlotDark', 'wallSlotLight', 'wallVideoPaused', 'fpsCap', 'titleOpacity', 'titleBlur', 'sideOpacity', 'sideBlur', 'inputOpacity', 'inputBlur', 'popupOpacity', 'popupBlur', 'wallRun', 'wallSeconds', 'wallChecks', 'wallShuffle']) {
         if (cfg[k] !== undefined) this[k] = cfg[k];
       }
       this.fpsCap = normFpsCap(this.fpsCap);
@@ -1642,7 +1994,10 @@
       }
 
       const radPx = this.radiusTier === 'sharp' ? 10 : this.radiusTier === 'balanced' ? 14 : 18;
-      const wallCss = this.wallpaper === 'auto' ? (baseP.ambient || '') : (PRESET_GRADIENTS[this.wallpaper]?.css || '');
+      const presetObj = PRESET_GRADIENTS[this.wallpaper];
+      const wallCss = this.wallpaper === 'auto'
+        ? (baseP.ambient ? ((isLight && /#(?:0|1)[0-9a-f]{5}/i.test(baseP.ambient)) ? (presetObj?.lightPreviewCss || '') : baseP.ambient) : '')
+        : ((isLight && presetObj?.lightCss) ? presetObj.lightCss : (presetObj?.css || ''));
       const isSceneWall = Boolean(AMBIENT_SCENES[this.wallpaper]);
       const isCodeWall = isSceneWall || (this.wallpaper !== 'off' && this.wallpaper !== 'custom' && Boolean(wallCss));
       const hasWall = this.wallpaper !== 'off' && (this.wallpaper === 'custom' ? Boolean(this.localUrl) : (isSceneWall || Boolean(wallCss)));
@@ -1650,7 +2005,7 @@
       const qSpec = WALL_QUALITIES[normWallQuality(this.wallQuality)];
       const sceneGlassBlur = isSceneWall ? qSpec.glassBlur : 'blur(18px)';
       const sceneMenuBlur = isSceneWall ? qSpec.menuBlur : 'blur(22px) saturate(135%)';
-      const panelOp = clamp(this.panelOpacity ?? 82, 45, 98);
+      const panelOp = clamp(this.panelOpacity ?? 74, 45, 98);
       const panelAlpha = Math.min(0.98, (panelOp / 100) + (isSceneWall ? qSpec.opBoost : 0));
       const composerAlpha = Math.max(0.95, Math.min(0.99, panelAlpha + 0.10));
       const composerBlur = isSceneWall ? qSpec.glassBlur : 'blur(16px)';
@@ -1703,14 +2058,17 @@
 
       if (isNative && hasWall) {
         const natCanvas = isLight ? `rgba(249,249,251,${convAlpha.toFixed(2)})` : `rgba(17,17,20,${convAlpha.toFixed(2)})`;
-        const natSide = isLight ? `rgba(244,244,247,${sideAlpha.toFixed(2)})` : `rgba(14,14,17,${sideAlpha.toFixed(2)})`;
         rules.push(`
           html, body, #root { background: transparent !important; }
-          .shell-debug-panel-margins { background-image: none !important; background-color: ${natSide} !important; }
+          .shell-debug-panel-margins { background-image: none !important; background-color: transparent !important; }
           #root main, #root main.bg-surface, #root main[id] { background-color: transparent !important; }
           #root > div > div.bg-surface:not(.rounded-s-xl-base),
           #root main > div.bg-surface:not(.rounded-s-xl-base) { background-color: transparent !important; }
-          .rounded-s-xl-base.bg-surface,
+          .rounded-s-xl-base.bg-surface {
+            background-color: var(--cp-conv-scrim-bg, ${natCanvas}) !important;
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
+          }
           [data-pulse-side-chat="1"],
           [data-pulse-right-panel="1"],
           [data-pulse-right-tabbar="1"] {
@@ -1792,26 +2150,27 @@
             #root :is([data-rail-chat-transcript="true"], [data-thread-find-target="conversation"], [class*="transcriptContent-"], [data-pulse-side-chat="1"]) a { color: ${resolvedAccent} !important; }
           ` : ''}
           html, body, #root { background: ${hasWall ? 'transparent' : p.sidebar} !important; color: ${p.fg} !important; }
-          .shell-debug-panel-margins { background-image: none !important; background-color: ${hasWall ? sideRgba : p.sidebar} !important; }
+          .shell-debug-panel-margins { background-image: none !important; background-color: transparent !important; }
           #root main, #root main.bg-surface, #root main[id] { background-color: transparent !important; }
           #root > div > div.bg-surface:not(.rounded-s-xl-base),
           #root main > div.bg-surface:not(.rounded-s-xl-base) { background-color: ${hasWall ? 'transparent' : canvasRgba} !important; }
           .rounded-s-xl-base.bg-surface {
-            background-color: ${canvasRgba} !important;
-            background-image: linear-gradient(90deg, transparent 8%, ${isLight ? 'rgba(255,255,255,0.92)' : 'rgba(255,255,255,0.12)'} 50%, transparent 92%)${topMist !== 'none' ? `, ${topMist}` : ''} !important;
-            background-size: 100% 1px${topMist !== 'none' ? ', 100% 100%' : ''} !important;
-            background-position: 0 0${topMist !== 'none' ? ', 0 0' : ''} !important;
+            background-color: var(--cp-conv-scrim-bg, ${canvasRgba}) !important;
+            background-image: ${topMist !== 'none' ? topMist : 'none'} !important;
+            background-size: 100% 100% !important;
+            background-position: 0 0 !important;
             background-repeat: no-repeat !important;
             backdrop-filter: none !important;
             -webkit-backdrop-filter: none !important;
-            border-left: 1px solid ${p.border} !important;
-            box-shadow: inset 0 1px 0 ${isLight ? 'rgba(255,255,255,0.75)' : 'rgba(255,255,255,0.045)'} !important;
+            border-left: 0 !important;
+            box-shadow: none !important;
           }
           [data-pulse-composer="true"] {
-            background: ${p.composer} !important;
+            background-color: var(--cp-input-bg, ${p.composer}) !important;
+            background-image: none !important;
             border-radius: ${radPx}px !important;
-            backdrop-filter: ${composerBlur} !important;
-            -webkit-backdrop-filter: ${composerBlur} !important;
+            backdrop-filter: var(--cp-input-blur, ${composerBlur}) !important;
+            -webkit-backdrop-filter: var(--cp-input-blur, ${composerBlur}) !important;
             border: 1px solid ${wallTint ? wallTint.border : (isLight ? 'rgba(24,24,27,0.11)' : 'rgba(255,255,255,0.095)')} !important;
             box-shadow: ${isLight ? '0 1px 2px rgba(24,24,27,0.04), 0 8px 24px rgba(24,24,27,0.06), inset 0 1px 0 rgba(255,255,255,0.9)' : '0 1px 2px rgba(0,0,0,0.34), 0 14px 36px rgba(0,0,0,0.44), inset 0 1px 0 rgba(255,255,255,0.065)'} !important;
             transition: border-color .18s ease, box-shadow .18s ease !important;
@@ -1834,23 +2193,14 @@
             box-shadow: none !important;
             outline: none !important;
           }
-          /* Bottom Atmospheric Mist Shield: prevents scrolled chat text from bleeding behind pets & composer while preserving wallpaper above */
+          /* The transcript fades independently of the wallpaper and input surface. */
           [data-pulse-composer-wrap="1"] {
             position: relative !important;
             isolation: isolate !important;
           }
           [data-pulse-composer-wrap="1"]::before {
-            content: '' !important;
-            position: absolute !important;
-            left: -24px !important; right: -24px !important; bottom: 0 !important;
-            top: -58px !important;
-            pointer-events: none !important;
-            z-index: 0 !important;
-            background: linear-gradient(180deg,
-              transparent 0%,
-              rgba(${hexToRgb(p.canvas)}, ${hasWall ? '0.68' : '0.80'}) 36%,
-              rgba(${hexToRgb(p.canvas)}, ${hasWall ? '0.92' : '0.98'}) 74%,
-              rgba(${hexToRgb(p.canvas)}, ${hasWall ? '0.96' : '1.00'}) 100%) !important;
+            content: none !important;
+            display: none !important;
           }
           [data-pulse-composer-child="1"] {
             position: relative !important;
@@ -1863,19 +2213,27 @@
           [data-composer-utility-rail],
           .bg-background-composer-action-bar,
           [class*="rail-"][class*="attached-"] > [class*="item-"] {
-            background: rgba(${hexToRgb(p.rail)}, ${Math.max(0.42, panelAlpha * 0.88).toFixed(2)}) !important;
+            background-color: var(--cp-input-rail-bg, rgba(${hexToRgb(p.rail)}, ${Math.max(0.42, panelAlpha * 0.88).toFixed(2)})) !important;
+            background-image: none !important;
             border-color: ${wallTint ? wallTint.border : p.border} !important;
-            backdrop-filter: ${sceneGlassBlur} !important;
-            -webkit-backdrop-filter: ${sceneGlassBlur} !important;
+            backdrop-filter: var(--cp-input-blur, ${composerBlur}) !important;
+            -webkit-backdrop-filter: var(--cp-input-blur, ${composerBlur}) !important;
           }
           #codex-pulse-home-studio .cphs-card, #codex-pulse-home-studio .cphs-pill {
-            background-color: rgba(${hexToRgb(p.card)}, ${panelAlpha.toFixed(2)}) !important;
+            box-shadow:0 4px 16px rgba(12,18,32,.065)!important;
+            background-color: var(--cp-popup-bg, rgba(${hexToRgb(p.card)}, ${panelAlpha.toFixed(2)})) !important;
+            background-image: none !important;
+            backdrop-filter: var(--cp-popup-blur, ${composerBlur}) !important;
+            -webkit-backdrop-filter: var(--cp-popup-blur, ${composerBlur}) !important;
             border-color: ${wallTint ? wallTint.border : p.border} !important;
           }
 
           /* Switch-Only 0.85s Chromatic Morph (NEVER fires when switching pages/threads under the same backdrop) */
           html[data-pulse-tint-morph="1"] .rounded-s-xl-base.bg-surface,
-          html[data-pulse-tint-morph="1"] .shell-debug-panel-margins,
+          html[data-pulse-tint-morph="1"] .shell-debug-panel-margins::before,
+          html[data-pulse-tint-morph="1"] .shell-debug-panel-margins::after,
+          html[data-pulse-tint-morph="1"] #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"]::after,
+          html[data-pulse-tint-morph="1"] [data-pulse-top-bar="1"],
           html[data-pulse-tint-morph="1"] [data-pulse-composer="true"],
           html[data-pulse-tint-morph="1"] [data-pulse-side-chat="1"],
           html[data-pulse-tint-morph="1"] [data-pulse-right-panel="1"],
@@ -2119,18 +2477,6 @@
           [data-pulse-secondary-composer="1"] ::selection {
             background: color-mix(in srgb, ${resolvedAccent} ${isLight ? '26%' : '36%'}, transparent) !important;
             color: ${p.fg} !important;
-          }
-
-          /* v5.7 Ultra-Slim 6px Precision Hairline Scrollbars */
-          ::-webkit-scrollbar { width: 6px !important; height: 6px !important; }
-          ::-webkit-scrollbar-track { background: transparent !important; }
-          ::-webkit-scrollbar-corner { background: transparent !important; }
-          ::-webkit-scrollbar-thumb {
-            background: ${isLight ? 'rgba(24,24,27,0.13)' : 'rgba(255,255,255,0.10)'} !important;
-            border-radius: 99px !important;
-          }
-          ::-webkit-scrollbar-thumb:hover {
-            background: ${isLight ? 'rgba(24,24,27,0.26)' : 'rgba(255,255,255,0.22)'} !important;
           }
 
           /* v5.7 Conversation Markdown Craft (Multi-version compatible: 26.1209 & 26.1212+) */
@@ -2452,9 +2798,10 @@
           /* Official Attached Context Utility Rail ([此计算机 | 项目]) seamlessly fused onto composer top */
           [data-composer-utility-rail],
           .bg-background-composer-action-bar {
-            background: rgba(${hexToRgb(p.rail)}, ${Math.max(0.42, panelAlpha * 0.88).toFixed(2)}) !important;
-            backdrop-filter: ${sceneGlassBlur} !important;
-            -webkit-backdrop-filter: ${sceneGlassBlur} !important;
+            background-color: var(--cp-input-rail-bg, rgba(${hexToRgb(p.rail)}, ${Math.max(0.42, panelAlpha * 0.88).toFixed(2)})) !important;
+            background-image: none !important;
+            backdrop-filter: var(--cp-input-blur, ${composerBlur}) !important;
+            -webkit-backdrop-filter: var(--cp-input-blur, ${composerBlur}) !important;
             border: 1px solid ${wallTint ? wallTint.border : (isLight ? 'rgba(24,24,27,0.09)' : 'rgba(255,255,255,0.075)')} !important;
             border-bottom: 0 !important;
             box-shadow: inset 0 1px 0 ${isLight ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.055)'} !important;
@@ -2607,11 +2954,6 @@
           [data-summary-panel-density] {
             border-color: ${isLight ? 'rgba(24,24,27,0.065)' : 'rgba(255,255,255,0.055)'} !important;
           }
-          [data-pulse-dot-header="1"] {
-            background: linear-gradient(180deg, ${p.canvas} 72%, transparent) !important;
-            backdrop-filter: blur(12px) !important;
-            -webkit-backdrop-filter: blur(12px) !important;
-          }
           html[data-pulse-summary-open] [data-app-shell-titlebar] > .pointer-events-none.absolute.inset-y-0.end-0.border-s {
             border-inline-start-width: 0 !important;
           }
@@ -2653,9 +2995,10 @@
           }
           /* Single-Layer Secondary Composer Precision Craft (zero additive border shift, inset ring + glow) */
           [data-pulse-secondary-composer="1"] {
-            background: ${p.composer} !important;
-            backdrop-filter: ${composerBlur} !important;
-            -webkit-backdrop-filter: ${composerBlur} !important;
+            background-color: var(--cp-input-bg, ${p.composer}) !important;
+            background-image: none !important;
+            backdrop-filter: var(--cp-input-blur, ${composerBlur}) !important;
+            -webkit-backdrop-filter: var(--cp-input-blur, ${composerBlur}) !important;
             box-shadow: inset 0 0 0 1px ${wallTint ? wallTint.border : (isLight ? 'rgba(24,24,27,0.12)' : 'rgba(255,255,255,0.12)')}, ${isLight ? '0 1px 2px rgba(24,24,27,0.04), 0 6px 18px rgba(24,24,27,0.06), inset 0 1px 0 rgba(255,255,255,0.9)' : '0 1px 2px rgba(0,0,0,0.30), 0 10px 28px rgba(0,0,0,0.42), inset 0 1px 0 rgba(255,255,255,0.085)'} !important;
             transition: box-shadow .18s ease, background-color .18s ease !important;
           }
@@ -2833,57 +3176,291 @@
         `);
       }
 
-      // The desktop may put bg-surface on main itself. Keep the sidebar tint
-      // off its full-window parent and apply the canvas mask exactly once.
+      // Seamless full-height left frosted glass sheet from top menubar to bottom edge.
+      // Flush square junctions eliminate both top & bottom corner wallpaper cutouts.
+      this.syncSidebarMetrics();
+      const natBaseHex = isLight ? '#f9f9fb' : '#111114';
+      const natSideHex = isLight ? '#f4f4f7' : '#101115';
+      const sideBaseHex = isNative ? natSideHex : p.sidebar;
+      const sideRgb = hexToRgb(sideBaseHex);
+      const chatBaseHex = isNative ? natBaseHex : p.canvas;
+      const chatRgb = hexToRgb(chatBaseHex);
+      const inputBaseHex = isNative ? (isLight ? '#ffffff' : '#19191c') : (wallTint && !this.wallTintByAccent ? wallTint.composer : p.card);
+      const inputRgb = hexToRgb(inputBaseHex);
+      const railRgb = hexToRgb(isNative ? natSideHex : p.rail);
+      const popupRgb = hexToRgb(isNative ? (isLight ? '#ffffff' : '#19191c') : p.card);
+      this._lastGlassCtx = {
+        isNative, isLight, hasWall, isSceneWall, isCodeWall, qSpec, wallTint,
+        natBaseHex, natSideHex, chatBaseHex, sideRgb, chatRgb, inputRgb, railRgb, popupRgb,
+        panelAlpha, composerAlpha, composerBlur, sceneGlassBlur
+      };
+      const glassVars = this._syncGlassVars();
+      const dotTopAlpha = hasWall ? (isLight ? 0.20 : 0.28) : 0.86;
+      const dotMidAlpha = hasWall ? (isLight ? 0.08 : 0.12) : 0.44;
+      const topRgb = glassVars.topRgb;
       rules.push(`
-        #root aside:is(.app-shell-left-panel,.left-nav){border-radius:0 var(--radius-xl-base,12px) var(--radius-xl-base,12px) 0!important}
-        #root :is(main[id],div).rounded-s-xl-base.bg-surface{border-radius:var(--radius-xl-base,12px) 0 0 var(--radius-xl-base,12px)!important}
+        /* The side composer is narrower than its pane. Leave the soft fade
+           to the host footer instead of painting a second rectangle behind it. */
+        #root [data-pulse-side-footer] [data-thread-composer-backdrop] {background:transparent!important}
+        #root :is([data-pulse-chat-footer],[data-pulse-side-footer])::before,
+        #root :is([data-pulse-chat-footer],[data-pulse-side-footer])::after {
+          inset-inline:0 var(--cp-footer-track,0px)!important;
+        }
+        #root .shell-debug-panel-margins { position: relative !important; background-color: transparent !important; background-image: none !important; }
+        html[data-pulse-side-open="1"]:not([data-pulse-focus]) #root .shell-debug-panel-margins::before {
+          content: '' !important;
+          position: absolute !important;
+          top: var(--cp-menu-h, 0px) !important; bottom: 0 !important; left: 0 !important;
+          width: var(--cp-side-w, 0px) !important;
+          pointer-events: none !important;
+          z-index: 0 !important;
+          background-color: var(--cp-side-bg, transparent) !important;
+          background-image: var(--cp-side-sheen, none) !important;
+          backdrop-filter: var(--cp-side-blur, none) !important;
+          -webkit-backdrop-filter: var(--cp-side-blur, none) !important;
+          box-shadow: var(--cp-side-shadow, none) !important;
+        }
+        ${hasWall ? `
+        #root .shell-debug-panel-margins::after {
+          content: '' !important;
+          position: absolute !important;
+          left: var(--cp-side-w, 0px) !important; right: 0 !important; bottom: 0 !important;
+          height: clamp(112px, 22vh, 210px) !important;
+          pointer-events: none !important;
+          z-index: 0 !important;
+          border-bottom-left-radius: var(--cp-corner, 0px);
+          opacity: 0;
+          transition: opacity .26s ease;
+          background: linear-gradient(0deg, rgba(${chatRgb}, ${look ? '0.18' : '0.52'}), transparent) !important;
+        }
+        html[data-pulse-chat] #root .shell-debug-panel-margins::after { opacity: 1 }
+        [data-pulse-fade-scroll], [data-pulse-fade-card="text"] {
+          --cp-text-fade:linear-gradient(#000 calc(var(--cp-fade, 100vh) - 46px),transparent var(--cp-fade, 100vh));
+          mask-image:var(--cp-text-fade)!important;
+        }
+        [data-pulse-fade-scroll="pane"] {
+          mask-image:var(--cp-text-fade),linear-gradient(to left,#000 var(--cp-track-w),transparent var(--cp-track-w))!important;
+        }
+        #root [data-pulse-chat-port][data-pulse-track] {
+          box-shadow:inset calc(-1 * var(--cp-track-w)) 0 rgba(${chatRgb},.26)!important;
+        }
+        /* The host paints two adjacent bands, both inset by the toolbar padding.
+           Keep its composer anchor and stop both bands at the scrollbar track. */
+        #root [data-pulse-chat-port][data-pulse-track] > [data-pulse-chat-footer] {
+          --cp-footer-track:var(--cp-track-w,0px);
+        }
+        #root [data-pulse-chat-footer]::after {border-bottom-left-radius:var(--cp-corner,0px)}
+        html:not([data-pulse-chat]) #root [data-pulse-chat-footer]::before,
+        html:not([data-pulse-chat]) #root [data-pulse-chat-footer]::after {content:none!important}
+        #pulse-turn-progress[data-pulse-fade-card] {
+          margin-bottom:calc(var(--cp-ptp-mb,14px) + var(--cp-card-extra,0px));
+        }
+        /* Expand the mask by 64px so the card shadow also fades, without
+           clipping it at the border. Clip hit testing below the input bar. */
+        #pulse-turn-progress[data-pulse-fade-card="text"] {
+          --cp-fade:calc(var(--cp-card-end) + 64px);
+          mask-clip:no-clip;mask-size:calc(100% + 128px) calc(100% + 128px);
+          mask-position:-64px -64px;mask-repeat:no-repeat;
+          clip-path:inset(-64px -64px max(-64px,calc(100% - var(--cp-card-end))) -64px);
+        }
+        #root [data-pulse-fade-pad="1"] {padding-bottom:var(--cp-fade-pad)!important}
+        [data-pulse-native-mist="1"] { background: transparent !important; backdrop-filter:none!important; box-shadow:none!important }
+        @media (prefers-reduced-motion:reduce) { #root .shell-debug-panel-margins::after { transition:none } }
+        html[data-pulse-focus] #root .shell-debug-panel-margins::after { left: 0 !important; }
+        ` : ''}
+        #root .shell-debug-panel-margins > [data-app-shell-workspace-row],
+        #root .shell-debug-panel-margins > .workspace-wrap,
+        #root aside:is(.app-shell-left-panel,.left-nav,[data-pulse-left-nav="1"]) {
+          position: relative !important;
+          z-index: 1 !important;
+        }
+        /* The webview lives in a sibling portal after the workspace. Keep it on
+           the same plane so it wins hit testing only within its own bounds. */
+        body > [data-embedded-frame-host-root][data-pulse-browser-portal] {
+          z-index: 1;
+        }
+        #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"] {
+          position: relative !important;
+          z-index: 40 !important;
+          isolation: isolate !important;
+          background: transparent !important;
+          background-image: none !important;
+          border-bottom: 0 !important;
+          box-shadow: none !important;
+          color: ${isNative ? 'inherit' : p.fg} !important;
+        }
+        #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"]::after {
+          content: '' !important;
+          position: absolute !important;
+          inset: 0 !important;
+          pointer-events: none !important;
+          z-index: -1 !important;
+          background-color: var(--cp-title-menu-bg, transparent) !important;
+          backdrop-filter: var(--cp-title-blur, none) !important;
+          -webkit-backdrop-filter: var(--cp-title-blur, none) !important;
+          border-bottom: 0 !important;
+          box-shadow: none !important;
+        }
+        [data-pulse-top-bar="1"] {
+          isolation: isolate !important;
+          background-color: transparent !important;
+          background-image: var(--cp-title-bar-bg, none) !important;
+          backdrop-filter: none !important;
+          -webkit-backdrop-filter: none !important;
+          border-bottom: 0 !important;
+          box-shadow: none !important;
+        }
+        [data-pulse-top-bar="1"]::before {
+          content: '' !important;
+          position: absolute !important;
+          inset: 0 !important;
+          pointer-events: none !important;
+          z-index: -1 !important;
+          backdrop-filter: var(--cp-title-bar-blur, none) !important;
+          -webkit-backdrop-filter: var(--cp-title-bar-blur, none) !important;
+          border-radius: inherit;
+        }
+        html[data-pulse-side-open="1"]:not([data-pulse-focus]) [data-pulse-top-bar="1"] { border-top-left-radius: var(--cp-corner) !important }
+        html[data-pulse-dot-view] #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"]::after,
+        html[data-pulse-dot-view] [data-app-shell-titlebar] {
+          background: transparent !important;
+          background-image: none !important;
+          backdrop-filter: none !important;
+          -webkit-backdrop-filter: none !important;
+          border-bottom: 0 !important;
+          box-shadow: none !important;
+        }
+        html[data-pulse-dot-view] [data-app-shell-titlebar]::before {
+          display: none !important;
+        }
+        [data-pulse-dot-header="1"] {
+          background-color: transparent !important;
+          background-image: linear-gradient(180deg, rgba(${topRgb}, ${dotTopAlpha.toFixed(2)}) 0%, rgba(${topRgb}, ${dotMidAlpha.toFixed(2)}) 54%, rgba(${topRgb}, 0) 100%) !important;
+          border-bottom: 0 !important;
+          box-shadow: none !important;
+          backdrop-filter: none !important;
+          -webkit-backdrop-filter: none !important;
+        }
+        #root aside:is(.app-shell-left-panel,.left-nav,[data-pulse-left-nav="1"]) {
+          border-radius: 0 !important;
+          background-color: transparent !important;
+          background-image: none !important;
+          backdrop-filter: none !important;
+          -webkit-backdrop-filter: none !important;
+        }
+        html[data-pulse-side-open="1"]:not([data-pulse-focus]) { --cp-corner: 12px }
+        #root :is(main[id],div).rounded-s-xl-base.bg-surface {
+          border-radius: var(--cp-corner,0px) 0 0 var(--cp-corner,0px) !important;
+          border: none !important;
+          box-shadow: inset 0 1px 0 ${isLight ? 'rgba(255,255,255,.50)' : 'rgba(255,255,255,.085)'}, inset 1px 0 0 ${isLight ? 'rgba(35,42,66,.13)' : 'rgba(255,255,255,.10)'} !important;
+          ${look ? 'background:transparent!important;backdrop-filter:none!important' : ''}
+        }
+        #root .rounded-s-xl-base[class*="backing-"]::before {
+          background: transparent !important;
+          border-radius: inherit !important;
+        }
+        #root aside [data-pulse-key-row="1"]:not(:hover):not(:focus-within) [data-pulse-key="1"],
+        #codex-pulse-sidebar-entry:not(:hover):not(:focus-within) .cp-nav-kbd {display:none!important}
+        #root aside [data-pulse-key-row="1"]:is(:hover,:focus-within) [data-pulse-key-title="1"] {
+          min-width:0!important; max-width:calc(100% - 52px)!important; text-overflow:ellipsis!important; white-space:nowrap!important; overflow:hidden!important
+        }
+        #root aside [data-pulse-key="1"] {flex-shrink:0!important;pointer-events:none}
+        #codex-pulse-home-studio .cphs-proj-bar i {opacity:.6}
+        #codex-pulse-home-studio .cphs-card {background-color:color-mix(in srgb,var(--cp-popup-bg) 88%,transparent)!important}
+        #root [data-pulse-home-greeting] button.underline {border:1px solid color-mix(in srgb,currentColor 12%,transparent)!important}
+        #root [data-pulse-composer="true"]:focus-within {outline:1px solid color-mix(in srgb,var(--cp-accent) 46%,transparent);outline-offset:0}
+        #codex-pulse-home-studio .cphs-qchip:not(:hover) {border-color:color-mix(in srgb,currentColor 7%,transparent);box-shadow:none;background:transparent}
+        #root [class*="Greeting-"] button.underline {font-weight:600}
+        html[data-pulse-question] #pulse-composer-gitbar { display:none!important }
       `);
-      const sidebar = look && document.querySelector('#root aside.app-shell-left-panel');
-      if (sidebar !== this.titleSide) {
-        this.titleObserver?.disconnect();
-        this.titleSide = sidebar;
-        this.titleObserver = sidebar && new ResizeObserver(() => {
-          document.documentElement.style.setProperty('--cp-side-w', sidebar.getBoundingClientRect().width + 'px');
-        });
-        if (sidebar) this.titleObserver.observe(sidebar);
-        else document.documentElement.style.removeProperty('--cp-side-w');
-      }
-      if (look) {
-        const bg = isNative ? (isLight ? '#f9f9fb' : '#111114') : p.canvas;
-        const side = `rgba(${hexToRgb(isNative ? bg : p.sidebar)},${sideAlpha})`;
-        const chat = `rgba(${hexToRgb(bg)},${convAlpha})`;
-        rules.push(`
-          #root .shell-debug-panel-margins {background:transparent!important}
-          #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"] {background:linear-gradient(90deg,${side} var(--cp-side-w,0px),${chat} var(--cp-side-w,0px))!important;color:${isNative ? 'inherit' : p.fg}!important}
-          #root aside:is(.app-shell-left-panel,.left-nav) {background-color:${side}!important}
-          #root :is(main[id],div).rounded-s-xl-base.bg-surface {background:${chat}!important;backdrop-filter:none!important}
-          #root .rounded-s-xl-base[class*="backing-"]::before {background:transparent!important}
-          #codex-pulse-backdrop {background:${bg}}
-        `);
-      }
-      const pad = look ? (look.fit === 'cover' ? look.wallBlur * 2 : 0) : 24;
-      const dim = (look?.wallDim ?? this.wallDim) / 100;
+      if (look) rules.push(`#codex-pulse-backdrop {background:${chatBaseHex}}`);
       rules.push(`
         #codex-pulse-backdrop{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden;contain:strict;transform:translateZ(0);opacity:${hasWall ? 1 : 0};transition:opacity .28s ease}
-        #codex-pulse-backdrop .cp-wall-grad,#codex-pulse-backdrop .cp-wall-scene,#codex-pulse-backdrop .cp-wall-img,#codex-pulse-backdrop .cp-wall-vid{
-          position:absolute;inset:${-pad}px;width:calc(100% + ${pad * 2}px);height:calc(100% + ${pad * 2}px);object-fit:${look?.fit || 'cover'};
+        #codex-pulse-backdrop .cp-wall-grad,#codex-pulse-backdrop .cp-wall-scene,#codex-pulse-backdrop .cp-wall-img,#codex-pulse-backdrop .cp-wall-vid,#codex-pulse-backdrop .cp-wall-vid-next,#codex-pulse-backdrop .cp-wall-vid-out{
+          max-width:none!important;max-height:none!important;
+          position:absolute;inset:calc(var(--cp-wall-pad, 24px) * -1);width:calc(100% + var(--cp-wall-pad, 24px) * 2);height:calc(100% + var(--cp-wall-pad, 24px) * 2);object-fit:${look?.fit || 'cover'};
           zoom:${look?.fit === 'scale-down' ? 'var(--cp-original)' : 1};
-          filter:${look?.wallBlur ? `blur(${look.wallBlur}px)` : 'none'};
+          filter:var(--cp-wall-blur, none);
         }
+        /* Fade the previous frame and its letterbox together. The shared
+           scrim stays above both tracks and the new track remains unaltered. */
+        #codex-pulse-backdrop .cp-wall-tracks{display:contents;background-color:inherit}
+        #codex-pulse-backdrop .cp-wall-tracks > .cp-wall-vid-out{background-color:inherit}
+        ${look?.fit === 'cover' ? `
+          /* Keep the same composited surface before, during and after a dissolve.
+             Preserve the overscan on each video; never filter the scrim. */
+          #codex-pulse-backdrop .cp-wall-tracks:has(> video:not([hidden])){
+            display:block;position:absolute;inset:0;z-index:2;background:transparent;
+            filter:var(--cp-wall-blur,none);transform:translateZ(0);
+          }
+          #codex-pulse-backdrop .cp-wall-tracks > video{filter:none}
+        ` : ''}
+        #codex-pulse-backdrop .cp-wall-vid-next{z-index:0}
+        #codex-pulse-backdrop .cp-wall-img,#codex-pulse-backdrop .cp-wall-vid{z-index:1}
+        #codex-pulse-backdrop .cp-wall-vid-out,#codex-pulse-backdrop .cp-wall-fade{z-index:2;pointer-events:none}
         #codex-pulse-backdrop .cp-wall-scene{inset:0;width:100%;height:100%;filter:none;transform:translateZ(0)}
         #codex-pulse-backdrop .cp-wall-grain{
           display:${isSceneWall || look ? 'none' : 'block'};
-          position:absolute;inset:0;opacity:${isLight ? 0.03 : 0.045};
+          position:absolute;inset:0;z-index:4;opacity:${isLight ? 0.03 : 0.045};
           background-image:radial-gradient(rgba(255,255,255,0.65) 0.5px, transparent 0.5px);
           background-size:3px 3px;
         }
         #codex-pulse-backdrop .cp-wall-scrim{
-          position:absolute;inset:0;
-          background:${isCodeWall || !dim ? 'transparent' : `rgba(5,9,16,${dim})`};
+          position:absolute;inset:0;z-index:3;
+          background:var(--cp-wall-dim-bg, transparent);
+        }
+        /* The veil follows the transcript column. Leave the wallpaper in
+           the gutters and around the composer at its original strength. */
+        html[data-pulse-local-ink][data-pulse-chat] #codex-pulse-backdrop .cp-wall-scrim::before{
+          content:"";position:absolute;inset:var(--cp-reading-box,0 100% 0 0);
+          background:linear-gradient(to right,transparent,var(--cp-reading-tone) var(--cp-reading-edge),
+            var(--cp-reading-tone) calc(100% - var(--cp-reading-edge)),transparent);
+          mask-image:linear-gradient(transparent,#000 min(60px,20%),#000 max(60%,calc(100% - 76px)),transparent);
+        }
+        html[data-pulse-local-ink] #root aside [data-app-action-sidebar-section-toggle],
+        html[data-pulse-local-ink] #root aside [data-app-action-sidebar-section-toggle] span,
+        html[data-pulse-local-ink] #root aside .pulse-sb-date{
+          color:${isLight ? '#292930' : '#f4f4f6'} !important;
+          text-shadow:0 1px 2px ${isLight ? 'rgba(255,255,255,.44)' : 'rgba(0,0,0,.52)'};
+        }
+        html[data-pulse-local-ink] #root aside [data-app-action-sidebar-section-toggle]{opacity:1!important}
+        html[data-pulse-local-ink] #root aside .pulse-sb-date{opacity:1}
+        html[data-pulse-local-ink] #root [data-pulse-chat-port] .markdown-prose-text{
+          text-shadow:0 1px 2px ${isLight ? 'rgba(255,255,255,.32)' : 'rgba(0,0,0,.36)'};
+        }
+        /* Native file links are inline mentions. They can be outside the
+           measured scroll port. Limit the contrast change to rendered prose. */
+        @media (forced-colors:none){
+          #root :is([class*="MarkdownRoot-"],.markdown-prose-text){
+            --cp-prose-blue:${isLight ? '#124598' : '#8dc6ff'};
+          }
+          html[data-pulse-local-ink] #root :is([class*="MarkdownRoot-"],.markdown-prose-text){
+            --cp-prose-blue:${isLight ? '#001854' : '#d4f3ff'};
+          }
+          #root :is([class*="MarkdownRoot-"],.markdown-prose-text) a[href]:not([role="button"],pre *,[contenteditable="true"] *),
+          #root :is([class*="MarkdownRoot-"],.markdown-prose-text) [data-appearance][data-tone="accent"]:is([class*="FileLink-"],[data-appearance="underlined-text"]):not(pre *,[contenteditable="true"] *){
+            --link-primary-text-color:var(--cp-prose-blue);
+            color:var(--cp-prose-blue)!important;
+            text-decoration-line:underline;
+            text-decoration-thickness:1px;
+            text-decoration-color:currentColor;
+            text-underline-offset:.17em;
+            text-shadow:0 1px 2px ${isLight ? 'rgba(255,255,255,.45)' : 'rgba(0,0,0,.56)'};
+          }
+        }
+        html[data-pulse-local-ink] #pulse-composer-gitbar{
+          background-color:${isLight ? 'rgba(255,255,255,.94)' : 'rgba(23,24,29,.93)'} !important;
+          color:${isLight ? '#292930' : '#e1e2e8'} !important;
+        }
+        html[data-pulse-local-ink]:not([data-pulse-light]) #pulse-composer-gitbar .pg-dirty{
+          background-color:rgba(225,161,67,.08);color:#ffe0a3
+        }
+        #codex-pulse-backdrop .cp-wall-scrim::after{
+          content:"";position:absolute;inset:0;
+          background:${look ? 'var(--cp-conv-scrim-bg,transparent)' : 'transparent'};
         }
         ${hasWall ? `
-          header, [data-thread-header], [class*="PageHeader-"], [class*="ThreadHeader-"] {
+          :is(header, [data-thread-header], [class*="PageHeader-"], [class*="ThreadHeader-"]):not([data-pulse-top-bar="1"]):not([data-app-shell-titlebar]):not([data-pulse-dot-header="1"]) {
             background: transparent !important;
             background-image: none !important;
             backdrop-filter: none !important;
@@ -2892,18 +3469,6 @@
           }
         ` : ''}
       `);
-
-      if (this.inputOpacity != null || this.inputBlur != null) {
-        const bg = isNative ? (isLight ? '#ffffff' : '#19191c') : p.card;
-        const blur = this.inputBlur ? 'blur(' + this.inputBlur + 'px)' : 'none';
-        rules.push(`
-          #root :is([data-pulse-composer="true"],[data-pulse-secondary-composer="1"]){
-            ${this.inputOpacity == null ? '' : 'background:rgba(' + hexToRgb(bg) + ',' + this.inputOpacity / 100 + ')!important;'}
-            ${this.inputBlur == null ? '' : 'backdrop-filter:' + blur + '!important;-webkit-backdrop-filter:' + blur + '!important;'}
-          }
-          ${this.inputOpacity == null ? '' : '#root [data-pulse-composer-wrap="1"]::before{display:none!important}'}
-        `);
-      }
       const nextStyleText = rules.join('\n');
       if (this._lastStyleText !== nextStyleText || !this.styleEl.textContent) {
         this._lastStyleText = nextStyleText;
@@ -2951,7 +3516,7 @@
       }
 
       if (look) this.startFade?.(this.localVideo ? vidEl : imgEl);
-      else this.endFade?.();
+      else if (!(this.fadeLayer && this.fadeLayer.classList?.contains('cp-wall-vid-out'))) this.endFade?.();
       this.syncWallCycle();
       this.horizonEl.hidden = !this.horizonGlow || isNative;
       this.horizonEl.dataset.light = String(isLight);
@@ -3752,11 +4317,118 @@
       };
     }
 
+    syncSidebarMetrics(asideEl) {
+      const rootEl = document.documentElement;
+      const el = asideEl || document.querySelector('#root aside:is(.app-shell-left-panel,.left-nav,[data-pulse-left-nav="1"])');
+      const update = node => {
+        if (this.destroyed || this.focusMode || !node || !node.isConnected) {
+          rootEl.style.setProperty('--cp-side-w', '0px');
+          rootEl.removeAttribute('data-pulse-side-open');
+          return;
+        }
+        const cs = getComputedStyle(node);
+        const r = node.getBoundingClientRect();
+        const w = (cs.display === 'none' || cs.visibility === 'hidden' || r.width < 1) ? 0 : (r.left <= 2 ? r.right : r.width);
+        if (w >= 1) {
+          rootEl.style.setProperty('--cp-side-w', `${w.toFixed(2)}px`);
+          rootEl.setAttribute('data-pulse-side-open', '1');
+        } else {
+          rootEl.style.setProperty('--cp-side-w', '0px');
+          rootEl.removeAttribute('data-pulse-side-open');
+        }
+      };
+      if (el !== this.titleSide) {
+        this.titleObserver?.disconnect();
+        this.titleSide = el || null;
+        this.titleObserver = el ? new ResizeObserver(() => update(this.titleSide)) : null;
+        if (el) this.titleObserver.observe(el);
+      }
+      update(this.titleSide);
+    }
+
+    _syncGlassVars() {
+      const ctx = this._lastGlassCtx;
+      if (!ctx) return { topRgb: '16, 18, 24' };
+      const { isNative, isLight, hasWall, isSceneWall, isCodeWall, qSpec, wallTint, natBaseHex, natSideHex, chatBaseHex, sideRgb, chatRgb, inputRgb, railRgb, popupRgb, panelAlpha, composerAlpha, composerBlur, sceneGlassBlur } = ctx;
+      const isNum = v => v != null && typeof v !== 'boolean' && String(v).trim() !== '' && Number.isFinite(Number(v));
+      const rootStyle = document.documentElement.style;
+      const setV = (k, v) => { if (rootStyle.getPropertyValue(k) !== v) rootStyle.setProperty(k, v); };
+      const look = this.localLook();
+      const pad = look ? (look.fit === 'cover' ? look.wallBlur * 3 : 0) : 24;
+      const dim = (look?.wallDim ?? this.wallDim) / 100;
+      const rawConvAlpha = (look ? look.convScrim : clamp(this.convScrim, 25, 96)) / 100;
+      const convAlpha = hasWall ? (isCodeWall ? (isLight ? Math.max(0.10, Math.min(0.40, rawConvAlpha * 0.36)) : Math.max(0.16, Math.min(0.58, rawConvAlpha * 0.64))) : rawConvAlpha) : 1;
+      setV('--cp-wall-pad', `${pad}px`);
+      setV('--cp-wall-blur', look?.wallBlur ? `blur(${look.wallBlur}px)` : 'none');
+      setV('--cp-wall-dim-bg', isCodeWall || !dim ? 'transparent' : `rgba(5,9,16,${dim})`);
+      // Apply once, above both video tracks. Preserve 0/100 and use a fixed curve
+      // for local media so the saved strength also works on dark frames in light mode.
+      const wholeAlpha = look ? Math.pow(convAlpha, isLight ? .29 : .36) : convAlpha;
+      setV('--cp-conv-scrim-bg', hasWall ? `rgba(${chatRgb},${wholeAlpha})` : (isNative ? `var(--color-surface, var(--color-token-main-surface-primary, ${natBaseHex}))` : chatBaseHex));
+
+      const hasSideOp = isNum(this.sideOpacity), hasSideBlur = isNum(this.sideBlur);
+      const applySide = !isNative || hasWall || hasSideOp || hasSideBlur;
+      const effSideA = hasSideOp ? clamp(Number(this.sideOpacity), 0, 100) / 100 : (hasWall ? (look ? 0.08 : Math.min(1,Math.max(.24,convAlpha*1.15))) : 1);
+      const effSideBlur = hasSideBlur ? (Number(this.sideBlur) > 0 ? `blur(${Math.round(clamp(this.sideBlur, 0, 32))}px)` : 'none') : 'none';
+      setV('--cp-side-bg', applySide ? `rgba(${sideRgb}, ${effSideA.toFixed(3)})` : `var(--color-token-side-bar-background, ${natSideHex})`);
+      setV('--cp-side-blur', applySide ? effSideBlur : 'none');
+      // A steady, local contrast floor avoids chasing the video's luminance.
+      // Taper to zero for a fully clear background or an already strong scrim.
+      const ink = look && rawConvAlpha > 0 && rawConvAlpha < .5;
+      document.documentElement.toggleAttribute('data-pulse-local-ink', !!ink);
+      const guard = ink ? Math.min(1, rawConvAlpha / .12) *
+        clamp((1 - wholeAlpha - (isLight ? .35 : .30)) * 1.2, 0, .30) : 0;
+      const inkRgb = isLight ? '255,255,255' : '6,8,13';
+      const tone = `rgba(${inkRgb},${guard.toFixed(3)})`;
+      this.backdrop?.style.setProperty('--cp-reading-tone', tone);
+      const sideGuard = guard * clamp(Math.min(effSideA / .06, (.18 - effSideA) / .06), 0, 1);
+      const sheen = `rgba(${inkRgb},${sideGuard.toFixed(3)})`;
+      setV('--cp-side-sheen', sideGuard ? `linear-gradient(transparent,${sheen} min(100px,20%),${sheen} max(60%,calc(100% - 50px)),transparent)` : 'none');
+      setV('--cp-side-shadow', 'none');
+
+      const hasTitleOp = isNum(this.titleOpacity), hasTitleBlur = isNum(this.titleBlur);
+      const tA = hasTitleOp ? clamp(Number(this.titleOpacity), 0, 100) / 100 : (hasWall ? 0.08 : 1);
+      const tMenuBg = (hasWall || hasTitleOp) ? (tA <= 0 ? 'transparent' : `rgba(${sideRgb}, ${tA.toFixed(3)})`) : (isNative ? `var(--color-surface, var(--color-token-main-surface-primary, ${natBaseHex}))` : chatBaseHex);
+      const tBarBg = hasWall || hasTitleOp ? `linear-gradient(${tMenuBg},${tMenuBg})` : 'none';
+      const tBlur = hasTitleBlur && this.titleBlur > 0 ? `blur(${Math.round(clamp(this.titleBlur, 0, 32))}px)` : 'none';
+      setV('--cp-title-menu-bg', hasWall && !look && !hasTitleOp ? `rgba(${sideRgb},${Math.min(1,Math.max(.24,convAlpha*1.15))})` : tMenuBg);
+      setV('--cp-title-bar-bg', tBarBg);
+      setV('--cp-title-blur', tBlur);
+      setV('--cp-title-bar-blur', tBlur);
+
+      const hasInOp = isNum(this.inputOpacity), hasInBlur = isNum(this.inputBlur);
+      const effInA = hasInOp ? clamp(Number(this.inputOpacity), 0, 100) / 100 : composerAlpha;
+      const effInBlur = hasInBlur ? (Number(this.inputBlur) > 0 ? `blur(${Math.round(clamp(this.inputBlur, 0, 32))}px)` : 'none') : composerBlur;
+      setV('--cp-input-bg', `rgba(${inputRgb}, ${effInA.toFixed(3)})`);
+      setV('--cp-input-rail-bg', `rgba(${hasInOp ? inputRgb : railRgb}, ${(effInA * 0.92).toFixed(3)})`);
+      setV('--cp-input-blur', effInBlur);
+
+      const hasPopOp = isNum(this.popupOpacity), hasPopBlur = isNum(this.popupBlur);
+      const effPopA = hasPopOp ? clamp(Number(this.popupOpacity), 0, 100) / 100 : (hasWall ? (isNum(this.panelOpacity) ? clamp(Number(this.panelOpacity), 45, 98) / 100 : 0.74) : Math.max(0.92, panelAlpha));
+      const effPopBlur = hasPopBlur ? (Number(this.popupBlur) > 0 ? `blur(${Math.round(clamp(this.popupBlur, 0, 32))}px)` : 'none') : (hasWall ? sceneGlassBlur : 'blur(16px)');
+      setV('--cp-popup-bg', `rgba(${popupRgb}, ${effPopA.toFixed(3)})`);
+      setV('--cp-popup-blur', effPopBlur);
+      return { topRgb: sideRgb };
+    }
+
+    applyLiveVars(patch = {}) {
+      for (const k of ['wallBlur', 'wallDim', 'convScrim', 'localWallLook', 'panelOpacity', 'titleOpacity', 'titleBlur', 'sideOpacity', 'sideBlur', 'inputOpacity', 'inputBlur', 'popupOpacity', 'popupBlur']) {
+        if (patch[k] !== undefined) this[k] = patch[k];
+      }
+      this._syncGlassVars();
+    }
+
     destroy() {
+      this.cancelWallPending();
       this.endFade?.();
-      clearTimeout(this.cycleTimer);
       this.titleObserver?.disconnect();
-      document.documentElement.style.removeProperty('--cp-side-w');
+      this.titleObserver = null;
+      this.titleSide = null;
+      document.documentElement.removeAttribute('data-pulse-local-ink');
+      for (const v of ['--cp-side-w','--cp-menu-h','--cp-wall-pad','--cp-wall-blur','--cp-wall-dim-bg','--cp-conv-scrim-bg','--cp-title-menu-bg','--cp-title-bar-bg','--cp-title-blur','--cp-title-bar-blur','--cp-side-bg','--cp-side-sheen','--cp-side-blur','--cp-side-shadow','--cp-input-bg','--cp-input-rail-bg','--cp-input-blur','--cp-popup-bg','--cp-popup-blur']) {
+        document.documentElement.style.removeProperty(v);
+      }
+      document.documentElement.removeAttribute('data-pulse-side-open');
       this.destroyed = true;
       this.syncCaption(null);
       if (this.raf) cancelAnimationFrame(this.raf);
@@ -3820,7 +4492,7 @@
   }
 
   window.__CodexPulseSurface = {
-    wallLook, wallIds,
+    sharedWallLook, wallLook, wallIds,
     isDrawDue,
     wallVersion,
     PALETTES,

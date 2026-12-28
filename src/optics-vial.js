@@ -3,9 +3,24 @@
 (() => {
   'use strict';
 
+  const isSafeTaskId = id => typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,96}$/.test(id.trim());
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const clamp = (v, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, Number.isFinite(Number(v)) ? Number(v) : lo));
   const ic = (name, size = 13) => window.__CodexPulseIcons?.ic(name, size) || '';
+
+  // Same geometry in the composer and the compact dock, including terminal states.
+  const stepBadges = {
+    done:['ptp-done-svg','prds-ok','已完成','<path d="M6.7 12.3l3.5 3.4 7.3-7.5" stroke-width="3.05"/>'],
+    active:['ptp-spin-dual','prds-spin','进行中','<circle cx="12" cy="12" r="10" stroke-width="1.9" opacity=".42"/><circle class="ptp-core" cx="12" cy="12" r="5.5" fill="currentColor" stroke="none"/>'],
+    pending:['ptp-pend','prds-pend','待执行','<circle cx="12" cy="12" r="3.1" fill="currentColor" stroke="none"/>'],
+    waiting:['ptp-wait-svg','prds-wait','等待确认','<path d="M9.55 8v8m4.9-8v8" stroke-width="2.8"/>'],
+    error:['ptp-err-svg','prds-err','执行失败','<path d="M8.25 8.25l7.5 7.5m0-7.5-7.5 7.5" stroke-width="2.55"/>'],
+    stopped:['ptp-stop','prds-stop','已停止','<rect x="7.6" y="7.6" width="8.8" height="8.8" rx="1.55" fill="currentColor" stroke="none"/>']
+  };
+  function stepBadge(st, dock = false) {
+    const [main,small,label,shape] = Object.hasOwn(stepBadges,st) ? stepBadges[st] : stepBadges.pending;
+    return `<svg role="img" aria-label="${label}" class="${dock ? small : main}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="11.3" fill="currentColor" stroke="none" opacity=".16"/>${shape}</svg>`;
+  }
 
   const CURRENCIES = {
     usd: { sym: '$', rate: 1, name: 'USD ($)' },
@@ -1286,8 +1301,9 @@
   }
 
   class InlineOpticsController {
-    constructor({ shadowRoot, onOpenDashboard, onOpenSubagent, onJumpSession, onCommand, onFloatMove, onPopoverOpen, onBuildHandover, onInsertText, onInsertCompact, onRequestGitDiff, onRequestFileDiff, onOpenHistorySearch, onPomodoroToggle, getPomodoroState, onRightDockCollapse, onDockFilesToggle, onOrbClick }) {
+    constructor({ shadowRoot, statusCard, onOpenDashboard, onOpenSubagent, onJumpSession, onCommand, onFloatMove, onPopoverOpen, onBuildHandover, onInsertText, onInsertCompact, onManualCompact, getManualCompactState, getCompactIdentity, onRequestGitDiff, onRequestFileDiff, onOpenHistorySearch, onPomodoroToggle, getPomodoroState, onRightDockCollapse, onDockFilesToggle, onOrbClick }) {
       this.shadow = shadowRoot;
+      this.statusCard = statusCard || null;
       this.onOpenDashboard = onOpenDashboard;
       this.onOpenSubagent = onOpenSubagent || null;
       this.onJumpSession = onJumpSession || null;
@@ -1297,6 +1313,11 @@
       this.onBuildHandover = onBuildHandover;
       this.onInsertText = onInsertText || null;
       this.onInsertCompact = onInsertCompact;
+      this.onManualCompact = onManualCompact || null;
+      this.getManualCompactState = getManualCompactState || null;
+      this.getCompactIdentity = getCompactIdentity || null;
+      this._guardCompactCapture = null;
+      this._popoverCompactCapture = null;
       this.onRequestGitDiff = onRequestGitDiff || null;
       this.onRequestFileDiff = onRequestFileDiff || null;
       this.onOpenHistorySearch = onOpenHistorySearch || null;
@@ -1326,8 +1347,9 @@
       this._lastGitFetchAt = 0;
       this._dockFilesOpen = false;
       this._dockSubsOpen = null;
-      this._lastSubParentId = '';
-      this._lastLiveSubs = 0;
+      this._lastSubScopeSig = '';
+      this._subDoneSeen = new Map();
+      this._nextSubEvictAt = 0;
       this._dockBgOpen = null;
       this._lastBgLive = 0;
       this._lastBgUrgent = 0;
@@ -1341,6 +1363,8 @@
       this.showTurnCard = true;
       this._turnCardCollapsed = false;
       this._turnCardUserCollapsed = null;
+      this._turnDoneSummaryActive = false;
+      this._turnCardDismissed = false;
       this._ptpStickBottom = true;
       this._ptpWasCollapsed = true;
       this._ptpLastSig = '';
@@ -1425,15 +1449,7 @@
         #pulse-inline-optics [data-tone="stalled"] .pio-dot{background:radial-gradient(circle at 34% 30%,#ffe4e6,#e87d8a 68%);box-shadow:0 0 6px rgba(232,125,138,0.46)}
         html[data-pulse-light] #pulse-inline-optics [data-tone="fast"] .pio-dot{background:radial-gradient(circle at 34% 30%,#a7f3d0,#15803d 72%);box-shadow:0 0 0 1px rgba(21,128,61,0.22)}
         html[data-pulse-light] #pulse-inline-optics [data-tone="normal"] .pio-dot{box-shadow:0 0 0 1px color-mix(in srgb,var(--cp-accent) 22%,transparent)}
-        @keyframes cpCtxBoilInline{0%,100%{box-shadow:0 0 0 0 rgba(244,114,128,0.24)}50%{box-shadow:0 0 0 2.5px rgba(244,114,128,0.06)}}
-        #pulse-inline-optics button[data-ctx-tier="warm"]{background:rgba(229,195,122,0.11)!important;border:1px solid rgba(229,195,122,0.32)!important;color:#e8cb8a!important}
-        #pulse-inline-optics button[data-ctx-tier="boil"]{background:rgba(244,114,128,0.13)!important;border:1px solid rgba(244,114,128,0.38)!important;color:#f9a8b4!important;font-weight:600!important;animation:cpCtxBoilInline 2.2s ease-in-out infinite}
-        #pulse-inline-optics button[data-ctx-tier="max"]{background:rgba(225,29,72,0.24)!important;border:1px solid rgba(244,114,128,0.62)!important;color:#ffe4e6!important;font-weight:600!important;animation:cpCtxBoilInline 1.7s ease-in-out infinite}
-        html[data-pulse-light] #pulse-inline-optics button[data-ctx-tier="warm"]{background:rgba(180,83,9,0.09)!important;border-color:rgba(180,83,9,0.28)!important;color:#92400e!important}
-        html[data-pulse-light] #pulse-inline-optics button[data-ctx-tier="boil"]{background:rgba(190,18,60,0.09)!important;border-color:rgba(190,18,60,0.32)!important;color:#9f1239!important}
-        html[data-pulse-light] #pulse-inline-optics button[data-ctx-tier="max"]{background:rgba(190,18,60,0.16)!important;border-color:rgba(190,18,60,0.48)!important;color:#881337!important}
-        #pulse-inline-optics .pio-ctx-tag{font-style:normal;font-size:9.5px;line-height:1;padding:1.5px 4px;border-radius:4px;background:rgba(244,114,128,0.26);color:#fff1f2;margin-left:1px}
-        html[data-pulse-light] #pulse-inline-optics .pio-ctx-tag{background:#be123c;color:#ffffff}
+        #pulse-inline-optics .pio-ctx-tag{font-size:10px;font-style:normal;opacity:.72}
         #pulse-inline-optics button[data-quota-low="true"]{
           background:rgba(229,195,122,0.14)!important;border:1px solid rgba(229,195,122,0.38)!important;
           color:#e5c37a!important;font-weight:600!important;padding:0 6px!important;
@@ -1489,18 +1505,16 @@
         html[data-pulse-light] #pulse-composer-gitbar .pg-dirty{background:rgba(180,83,9,0.09);border-color:rgba(180,83,9,0.22);color:#92400e}
         #pulse-composer-gitbar .pg-lock{display:inline-flex;align-items:center;gap:3px;padding:1px 5px;border-radius:5px;background:color-mix(in srgb,currentColor 10%,transparent);border:1px solid color-mix(in srgb,currentColor 24%,transparent);color:var(--cp-accent);font-size:10px;font-weight:600}
 
-        /* v5.5 High-Craft In-Conversation Timeline Progress Card (Specular Rim + Connected Spine) */
+        /* Fig 1 Style Frosted Plan Checklist Card */
         #pulse-turn-progress{
           position:relative;overflow:hidden;align-self:center;display:flex;flex-direction:column;flex:none;
           width:min(calc(100% - 32px), var(--cp-turn-card-maxw, var(--thread-content-max-width, 760px)));
-          max-width:840px;max-height:var(--cp-ptp-maxh, 240px);
-          margin:14px auto var(--cp-ptp-mb, 14px);padding:12px 14px;border-radius:14px;box-sizing:border-box;
-          background:
-            radial-gradient(ellipse 56% 78% at 50% -10%, color-mix(in srgb,var(--cp-accent) 11%,transparent), transparent 70%),
-            linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.008) 42%, transparent),
-            color-mix(in srgb, var(--color-token-bg-secondary,#151518) 95%, transparent);
-          border:1px solid rgba(255,255,255,0.085);
-          box-shadow:0 1px 0 rgba(255,255,255,0.05) inset, 0 12px 32px rgba(0,0,0,0.28);
+          max-width:840px;max-height:var(--cp-ptp-maxh, 280px);
+          margin:14px auto var(--cp-ptp-mb, 14px);padding:0;border-radius:14px;box-sizing:border-box;
+          background:var(--cp-popup-bg, color-mix(in srgb, var(--color-token-bg-secondary,#151518) 76%, transparent));
+          backdrop-filter:var(--cp-popup-blur, blur(18px));-webkit-backdrop-filter:var(--cp-popup-blur, blur(18px));
+          border:1px solid rgba(255,255,255,0.11);
+          box-shadow:0 1px 0 rgba(255,255,255,0.1) inset, 0 9px 26px rgba(0,0,0,0.20);
           font:500 12.5px/1.45 'Segoe UI Variable','Segoe UI',system-ui,sans-serif;
           font-variant-numeric:tabular-nums;
           color:var(--color-token-text-primary,#f4f4f5);
@@ -1508,73 +1522,71 @@
         }
         #pulse-turn-progress::before{
           content:'';position:absolute;left:10%;right:10%;top:0;height:1px;pointer-events:none;
-          background:linear-gradient(90deg, transparent, color-mix(in srgb,var(--cp-accent) 52%,transparent), transparent);
+          background:linear-gradient(90deg, transparent, color-mix(in srgb,var(--cp-accent) 48%,transparent), transparent);
         }
         html[data-pulse-light] #pulse-turn-progress{
-          background:
-            radial-gradient(ellipse 56% 78% at 50% -10%, color-mix(in srgb,var(--cp-accent) 6.5%,transparent), transparent 70%),
-            linear-gradient(180deg, #ffffff, #fafaf8);
-          border-color:rgba(24,24,27,0.095);
-          box-shadow:0 1px 0 rgba(255,255,255,0.95) inset, 0 6px 20px rgba(24,24,27,0.06);
+          border-color:rgba(24,24,27,0.10);
+          box-shadow:0 1px 0 rgba(255,255,255,0.82) inset, 0 10px 28px rgba(24,24,27,0.08);
         }
-        html[data-pulse-light] #pulse-turn-progress::before{
-          opacity:.46;
-        }
+        html[data-pulse-light] #pulse-turn-progress::before{opacity:.42}
         #pulse-turn-progress[hidden]{display:none!important}
-        #pulse-turn-progress[data-compact-v="1"]{margin:10px auto var(--cp-ptp-mb, 10px);padding:10px 12px}
-        #pulse-turn-progress[data-collapsed="1"]{padding:9px 13px}
-        #pulse-turn-progress[data-collapsed="1"] .ptp-head{padding-bottom:0;margin-bottom:0;border-bottom:0}
-        #pulse-turn-progress .ptp-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid rgba(255,255,255,0.065)}
+        #pulse-turn-progress .ptp-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px 9px 14px;border-bottom:1px solid rgba(255,255,255,0.07)}
+        #pulse-turn-progress[data-collapsed="1"] .ptp-head{border-bottom:0;padding:8px 12px}
         html[data-pulse-light] #pulse-turn-progress .ptp-head{border-bottom-color:rgba(24,24,27,0.07)}
-        #pulse-turn-progress .ptp-title{display:inline-flex;align-items:center;gap:8px;min-width:0;font-size:11.5px;color:var(--color-token-text-secondary,#a1a1aa);letter-spacing:.01em}
-        #pulse-turn-progress .ptp-cur-inline{max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--color-token-text-primary,#e4e4e7);font-weight:500}
+        #pulse-turn-progress .ptp-title{display:inline-flex;align-items:center;gap:8px;min-width:0;font-size:11.5px;color:var(--color-token-text-secondary,#a1a1aa)}
+        #pulse-turn-progress .ptp-cur-inline{max-width:300px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--color-token-text-primary,#e4e4e7);font-weight:500}
         html[data-pulse-light] #pulse-turn-progress .ptp-cur-inline{color:#27272a}
         #pulse-turn-progress .ptp-toggle svg{transition:transform .16s cubic-bezier(0.22,1,0.36,1)}
         #pulse-turn-progress[data-collapsed="1"] .ptp-toggle svg{transform:rotate(-90deg)}
-        #pulse-turn-progress .ptp-toggle:active{transform:scale(0.92)}
+        #pulse-turn-progress .ptp-toggle:active,#pulse-turn-progress .ptp-dismiss:active{transform:scale(0.92)}
         #pulse-turn-progress .ptp-title strong{color:var(--color-token-text-primary,#f4f4f5);font-weight:600;font-size:12px}
-        #pulse-turn-progress .ptp-badge{padding:1px 7px;border-radius:99px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.08);color:var(--color-token-text-primary,#e4e4e7);font-size:10.5px;font-weight:500}
-        html[data-pulse-light] #pulse-turn-progress .ptp-badge{background:rgba(24,24,27,0.045);border-color:rgba(24,24,27,0.08);color:#27272a}
-        #pulse-turn-progress .ptp-head-r{display:inline-flex;align-items:center;gap:8px}
-        #pulse-turn-progress .ptp-hrail{width:64px;height:3px;border-radius:99px;background:rgba(255,255,255,0.08);overflow:hidden;display:block}
+        #pulse-turn-progress .ptp-badge{padding:1px 7px;border-radius:99px;background:color-mix(in srgb,var(--cp-accent) 16%,transparent);color:var(--cp-accent);font:600 10.5px/1.35 Consolas,monospace}
+        #pulse-turn-progress .ptp-head-r{display:inline-flex;align-items:center;gap:6px;flex:none}
+        #pulse-turn-progress .ptp-hrail{width:54px;height:3px;border-radius:99px;background:rgba(255,255,255,0.09);overflow:hidden;display:block}
         html[data-pulse-light] #pulse-turn-progress .ptp-hrail{background:rgba(24,24,27,0.09)}
         #pulse-turn-progress .ptp-hrail i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg, color-mix(in srgb,var(--cp-accent) 60%,transparent), var(--cp-accent));transition:width .28s ease}
-        #pulse-turn-progress .ptp-toggle{width:24px;height:24px;border:0;background:transparent;color:var(--color-token-text-tertiary,#8e8e98);display:grid;place-items:center;cursor:pointer;border-radius:6px}
-        #pulse-turn-progress .ptp-toggle:hover{color:var(--color-token-text-primary,#f4f4f5);background:rgba(148,163,184,0.12)}
-        #pulse-turn-progress .ptp-list{position:relative;display:flex;flex-direction:column;gap:4px;flex:1 1 auto;min-height:0;max-height:var(--cp-ptp-list-maxh, 176px);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;padding-right:2px}
-        #pulse-turn-progress .ptp-list::before{
-          content:'';position:absolute;left:14px;top:14px;bottom:14px;width:1px;pointer-events:none;
-          background:linear-gradient(180deg,color-mix(in srgb,currentColor 11%,transparent),color-mix(in srgb,var(--cp-accent) 26%,transparent));
-        }
-        #pulse-turn-progress .ptp-item{
-          position:relative;flex:none;display:flex;align-items:center;gap:10px;min-width:0;
-          padding:5px 8px;border-radius:8px;border:1px solid transparent;
-        }
-        #pulse-turn-progress .ptp-item[data-st="active"]{
-          background:linear-gradient(90deg,var(--cp-accent-bg),transparent);
-          border-color:color-mix(in srgb,var(--cp-accent) 19%,transparent);
-        }
-        #pulse-turn-progress .ptp-item[data-st="waiting"]{
-          background:linear-gradient(90deg, rgba(240,188,92,0.09), transparent 72%);
-          border-color:rgba(240,188,92,0.22);
-        }
-        #pulse-turn-progress .ptp-ic{width:14px;height:14px;flex:none;display:grid;place-items:center;position:relative;z-index:1;background:var(--color-token-bg-secondary,#151518);border-radius:50%}
-        html[data-pulse-light] #pulse-turn-progress .ptp-ic{background:#fcfcfb}
-        #pulse-turn-progress .ptp-item[data-st="active"] .ptp-ic{background:transparent}
+        #pulse-turn-progress .ptp-toggle,#pulse-turn-progress .ptp-dismiss{width:22px;height:22px;border:0;background:transparent;color:var(--color-token-text-tertiary,#8e8e98);display:grid;place-items:center;cursor:pointer;border-radius:6px}
+        #pulse-turn-progress .ptp-toggle:hover,#pulse-turn-progress .ptp-dismiss:hover{color:var(--color-token-text-primary,#f4f4f5);background:rgba(148,163,184,0.14)}
+        #pulse-turn-progress .ptp-list{position:relative;display:flex;flex-direction:column;gap:0;flex:1 1 auto;min-height:0;max-height:var(--cp-ptp-list-maxh, 210px);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+        #pulse-turn-progress .ptp-item{position:relative;flex:none;display:flex;align-items:center;gap:11px;min-width:0;padding:7px 14px;border:0}
+        #pulse-turn-progress[data-compact-v="1"] .ptp-item{padding:5px 12px}
+        #pulse-turn-progress .ptp-item[data-st="active"]{background:linear-gradient(90deg,color-mix(in srgb,var(--cp-accent) 32%,transparent),color-mix(in srgb,var(--cp-accent) 11%,transparent) 74%,transparent)}
+        html[data-pulse-light] #pulse-turn-progress .ptp-item[data-st="active"]{background:linear-gradient(90deg,color-mix(in srgb,var(--cp-accent) 18%,transparent),color-mix(in srgb,var(--cp-accent) 5%,transparent) 75%,transparent)}
+        #pulse-turn-progress .ptp-item[data-st="waiting"]{background:linear-gradient(90deg,rgba(240,188,92,0.16),transparent 74%)}
+        #pulse-turn-progress .ptp-ic{width:16px;height:16px;flex:none;display:grid;place-items:center;position:relative;z-index:1}
         #pulse-turn-progress .ptp-txt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px}
-        #pulse-turn-progress .ptp-item[data-st="done"] .ptp-txt{color:var(--color-token-text-tertiary,#8e8e98);opacity:.78;font-weight:400}
-        #pulse-turn-progress .ptp-item[data-st="active"] .ptp-txt{color:var(--color-token-text-primary,#f4f4f5);font-weight:500}
+        #pulse-turn-progress .ptp-item[data-st="done"] .ptp-txt{color:var(--color-token-text-tertiary,#8e8e98);opacity:.82;font-weight:400}
+        #pulse-turn-progress .ptp-item[data-st="stopped"] .ptp-txt{color:var(--color-token-text-tertiary,#8e8e98);opacity:.78;font-weight:400}
+        #pulse-turn-progress .ptp-item[data-st="pending"] .ptp-txt{color:var(--color-token-text-secondary,#b7c0d2);font-weight:400}
+        html[data-pulse-light] #pulse-turn-progress .ptp-item[data-st="pending"] .ptp-txt{color:#4a515d}
+        #pulse-turn-progress .ptp-item[data-st="active"] .ptp-txt{color:var(--color-token-text-primary,#ffffff);font-weight:550}
+        html[data-pulse-light] #pulse-turn-progress .ptp-item[data-st="active"] .ptp-txt{color:#111318}
         #pulse-turn-progress .ptp-item[data-st="waiting"] .ptp-txt{color:#eab308;font-weight:500}
         html[data-pulse-light] #pulse-turn-progress .ptp-item[data-st="waiting"] .ptp-txt{color:#a16207}
         #pulse-turn-progress .ptp-item[data-st="error"] .ptp-txt{color:#f47280;font-weight:500}
         #pulse-turn-progress .ptp-dur{font:400 10.5px/1 Consolas,'Segoe UI',monospace;color:var(--color-token-text-tertiary,#71717a);flex:none}
-        @keyframes cpSpinFine{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
-        #pulse-turn-progress .ptp-spin{display:block;color:var(--cp-accent)}
-        @media (prefers-reduced-motion:no-preference){#pulse-turn-progress .ptp-spin{animation:cpSpinFine 1.8s linear infinite}}
-        #pulse-turn-progress .ptp-done-svg{color:rgba(110,231,183,0.82);display:block}
-        html[data-pulse-light] #pulse-turn-progress .ptp-done-svg{color:#15803d}
-        #pulse-turn-progress .ptp-err-svg{color:#f47280;display:block}
-        #pulse-turn-progress .ptp-wait-svg{color:#f0bc5c;display:block}
+        #pulse-turn-progress .ptp-foot{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 14px;border-top:1px solid rgba(255,255,255,0.07);font:11.5px/1.35 Consolas,'Segoe UI',monospace;color:var(--color-token-text-secondary,#9ea8bc)}
+        html[data-pulse-light] #pulse-turn-progress .ptp-foot{border-top-color:rgba(24,24,27,0.07);color:#525866}
+        #pulse-turn-progress .ptp-foot span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        #pulse-turn-progress .ptp-item:not(:last-child)::after{
+          content:'';position:absolute;top:calc(50% + 7.5px);bottom:calc(-50% + 7.5px);width:1px;left:21.5px;
+          background:color-mix(in srgb,currentColor 18%,transparent);pointer-events:none
+        }
+        #pulse-turn-progress[data-compact-v="1"] .ptp-item:not(:last-child)::after{left:19.5px}
+        #pulse-turn-progress .ptp-ic svg{width:16px;height:16px;display:block}
+        #pulse-turn-progress .ptp-spin-dual{color:var(--cp-accent)}
+        #pulse-turn-progress .ptp-done-svg{color:#60dcad}
+        #pulse-turn-progress .ptp-pend{color:#9aa6be}
+        #pulse-turn-progress .ptp-stop{color:#b3bbcb}
+        #pulse-turn-progress .ptp-err-svg{color:#ff7f91}
+        #pulse-turn-progress .ptp-wait-svg{color:#ffc065}
+        html[data-pulse-light] #pulse-turn-progress .ptp-done-svg{color:#108258}
+        html[data-pulse-light] #pulse-turn-progress .ptp-pend{color:#8490a4}
+        html[data-pulse-light] #pulse-turn-progress .ptp-stop{color:#646e83}
+        html[data-pulse-light] #pulse-turn-progress .ptp-err-svg{color:#d43c4f}
+        html[data-pulse-light] #pulse-turn-progress .ptp-wait-svg{color:#bf7009}
+        @keyframes cpStepBreath{0%,100%{transform:scale(.78);opacity:.72}50%{transform:scale(1);opacity:1}}
+        @media(prefers-reduced-motion:no-preference){#pulse-turn-progress .ptp-core{transform-origin:center;animation:cpStepBreath 2.3s ease-in-out infinite}}
       `;
       (document.head || document.documentElement).appendChild(st);
       this.hostStyle = st;
@@ -1708,7 +1720,10 @@
         this.orbSpinner = new TaskOrbSpinner(this.orbLens.querySelector('canvas'));
         this.orbSpinner.setPlayback(this._windowVisible, this.fpsCap);
       }
-      if (typeof cfg.rightDockCollapsed === 'boolean') this.rightDockCollapsed = cfg.rightDockCollapsed;
+      if (typeof cfg.rightDockCollapsed === 'boolean') {
+        this.rightDockCollapsed = cfg.rightDockCollapsed;
+        if (cfg.rightDockCollapsed) this._dockTempPeek = false;
+      }
       if (typeof cfg.dockFilesOpen === 'boolean') this._dockFilesOpen = cfg.dockFilesOpen;
       if (typeof cfg.showTurnCard === 'boolean') this.showTurnCard = cfg.showTurnCard;
       if (typeof cfg.showGitBar === 'boolean') this.showGitBar = cfg.showGitBar;
@@ -1750,11 +1765,43 @@
         <span class="pcg-dot"></span>
         <span class="pcg-txt">上下文 <b data-cg-pct>0%</b><span class="pcg-sub"> · 建议交接新对话</span></span>
         <button type="button" class="pcg-primary" data-cg-act="handover">${ic('clipboard', 11)}<span>一键交接</span></button>
-        <button type="button" class="pcg-btn" data-cg-act="compact">填入 /compact</button>
+        <button type="button" class="pcg-btn" data-cg-act="compact">立即压缩</button>
         <button type="button" class="pcg-close" data-cg-act="dismiss" aria-label="本轮暂不提醒">${ic('x', 11)}</button>
       `;
       this.shadow.appendChild(el);
       this.ctxGuardEl = el;
+      const clrPress = (defer = false) => {
+        clearTimeout(this._guardPressT);
+        this._guardPressT = 0;
+        if (defer) { this._guardPressT = setTimeout(() => clrPress(false), 0); return; }
+        this._guardPressCap = null;
+        this._guardPressPtr = false;
+        window.removeEventListener('pointerup', this._onGuardWinUp, true);
+        window.removeEventListener('pointercancel', this._onGuardWinCancel, true);
+      };
+      this._clearGuardPress = clrPress;
+      this._onGuardWinUp = () => clrPress(true);
+      this._onGuardWinCancel = () => clrPress(false);
+      const armPress = isPtr => {
+        clrPress(false);
+        this._guardPressPtr = isPtr;
+        this._guardPressCap = this._guardCompactCapture || this.getCompactIdentity?.() || { threadId: '' };
+      };
+      el.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || !e.target.closest('button[data-cg-act="compact"]')) return;
+        armPress(true);
+        window.addEventListener('pointerup', this._onGuardWinUp, true);
+        window.addEventListener('pointercancel', this._onGuardWinCancel, true);
+      });
+      el.addEventListener('keydown', e => {
+        if (!e.repeat && (e.key === 'Enter' || e.key === ' ') && e.target.closest('button[data-cg-act="compact"]')) armPress(false);
+      });
+      el.addEventListener('keyup', e => {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('button[data-cg-act="compact"]')) clrPress(true);
+      });
+      el.addEventListener('focusout', e => {
+        if (!this._guardPressPtr && e.target.closest?.('button[data-cg-act="compact"]')) clrPress(true);
+      });
       el.addEventListener('click', e => {
         const b = e.target.closest('button[data-cg-act]');
         if (!b) return;
@@ -1765,7 +1812,9 @@
           b.innerHTML = res?.ok ? `${ic('check', 12)}<span>已复制交接词</span>` : '<span>先切进多轮对话</span>';
           this._guardNoticeTimer = setTimeout(() => { if (b.isConnected) b.innerHTML = `${ic('clipboard', 12)}<span>一键交接</span>`; }, 2200);
         } else if (act === 'compact') {
-          this.insertCompactCommand(b);
+          const cap = this._guardPressCap || this._guardCompactCapture;
+          clrPress(false);
+          this.triggerManualCompact('ctx-guard', cap);
         } else if (act === 'dismiss') {
           const s = this.telemetry?.session || {};
           const key = String(s.threadId || s.title || 'active');
@@ -1777,6 +1826,9 @@
             this._guardDismissedMap.delete(this._guardDismissedMap.keys().next().value);
           }
           this.ctxGuardEl.hidden = true;
+          this._guardCompactCapture = null;
+          this.refreshRightDock();
+          clrPress(false);
         }
       });
     }
@@ -1806,17 +1858,29 @@
       const curKey = String(s.threadId || s.title || 'active');
       if (!this.ctxGuard || ctxPct < 75 || this._autoCompactVisible) {
         this.ctxGuardEl.hidden = true;
+        this._guardCompactCapture = null;
+        this._clearGuardPress?.(false);
         return;
       }
       const dismissedPct = this._guardDismissedMap.get(curKey);
       if (Number.isFinite(dismissedPct) && ctxPct < dismissedPct + 10) {
         this.ctxGuardEl.hidden = true;
+        this._guardCompactCapture = null;
+        this._clearGuardPress?.(false);
         return;
       }
+      const wasHidden = this.ctxGuardEl.hidden;
       const pctEl = this.ctxGuardEl.querySelector('[data-cg-pct]');
       if (pctEl) pctEl.textContent = `${Math.round(ctxPct)}%`;
       this.ctxGuardEl.dataset.level = ctxPct >= 85 ? 'critical' : 'warn';
       this.ctxGuardEl.hidden = false;
+      const liveId = this.getCompactIdentity?.() || null;
+      const telUiTid = String(this.telemetry?.uiContext?.threadId || (!this.telemetry?.lockedThreadId && !this.telemetry?.subagents?.lockedSubagentId && !this.telemetry?.session?.isSubagent ? this.telemetry?.session?.threadId : '') || '').trim().toLowerCase().replace(/^local:/, '');
+      const liveTid = String(liveId?.threadId || '').trim().toLowerCase().replace(/^local:/, '');
+      if (wasHidden || !this._guardCompactCapture?.threadId || !telUiTid || (liveTid && telUiTid === liveTid)) {
+        this._guardCompactCapture = liveId;
+      }
+      this.syncManualCompactUi();
       this.positionContextGuard();
     }
 
@@ -1826,7 +1890,7 @@
       dock.setAttribute('aria-label', 'Codex Pulse 右侧悬浮概览卡');
       dock.hidden = true;
       dock.innerHTML = `
-        <div class="prd-head" title="悬停顶部标题区可临时透视下方内容">
+        <div class="prd-head">
           <span class="prd-title"><i class="prd-dot" data-prd-dot></i>概览</span>
           <div class="prd-hacts">
             <button type="button" class="prd-ic-btn" data-prd-act="collapse" title="收起至右侧边缘">${ic('pin', 13)}</button>
@@ -1862,7 +1926,7 @@
         </div>
         <div class="prd-sec prd-prog-sec">
           <div class="prd-prog-head">
-            <span class="prd-sublbl" title="最近步骤的完成情况，不代表整个任务的进度">最近步骤 <em class="prd-scnt" data-prd-scnt hidden>0/0</em></span>
+            <span class="prd-sublbl" title="优先展示执行计划，无显式计划时回退最近工具步骤"><span data-prd-prog-lbl>最近步骤</span> <em class="prd-scnt" data-prd-scnt hidden>0/0</em></span>
             <span class="prd-spct" data-prd-spct hidden>0%</span>
           </div>
           <div class="prd-orb-row" id="prd-orb-zone">
@@ -1886,8 +1950,8 @@
         </div>
         <div class="prd-sec prd-sub-sec" data-prd-sub-sec hidden>
           <button type="button" class="prd-subhead prd-sub-toggle" data-prd-act="toggle-subs" aria-expanded="false">
-            <span class="prd-sub-hl">${ic('network', 12)}<span>子代理</span><em class="prd-sub-badge" data-prd-sub-badge>0</em></span>
-            <span class="prd-sh-r"><b class="prd-sub-cost" data-prd-sub-cost></b>${ic('chevronDown', 12)}</span>
+            <span class="prd-sub-hl">${ic('network', 12)}<span>子代理任务</span><em class="prd-sub-badge" data-prd-sub-badge>0</em></span>
+            <span class="prd-sh-r"><b class="prd-bg-alert" data-prd-sub-alert hidden></b><b class="prd-sub-cost" data-prd-sub-cost></b>${ic('chevronDown', 12)}</span>
           </button>
           <div class="prd-sub-list" data-prd-sub-list hidden></div>
         </div>
@@ -1936,17 +2000,6 @@
       `;
       this.shadow.appendChild(dock);
       this.dockEl = dock;
-      const headEl = dock.querySelector('.prd-head');
-      if (headEl) {
-        const setPeek = on => {
-          if (on) dock.dataset.peekThrough = 'true';
-          else delete dock.dataset.peekThrough;
-        };
-        headEl.addEventListener('pointerenter', e => setPeek(!e.target.closest('.prd-hacts')));
-        headEl.addEventListener('pointermove', e => setPeek(!e.target.closest('.prd-hacts')));
-        headEl.addEventListener('pointerleave', () => setPeek(false));
-        dock.addEventListener('pointerleave', () => setPeek(false));
-      }
       const orbZone = this.orbLens = dock.querySelector('.prd-orb-lens');
       if (orbZone) {
         orbZone.remove();
@@ -1992,7 +2045,10 @@
         const subBtn = e.target.closest('button[data-prd-sub-id]');
         if (subBtn) {
           e.stopPropagation();
-          const sid = subBtn.getAttribute('data-prd-sub-id') || '';
+          const sid = (subBtn.getAttribute('data-prd-sub-id') || '').trim();
+          const effSub = this.telemetry?.uiContext?.subagents || this.telemetry?.subagents;
+          const okSub = isSafeTaskId(sid) && (effSub?.items || []).some(x => x && x.threadId === sid);
+          if (!okSub) return;
           if (this.onOpenSubagent) this.onOpenSubagent(sid);
           else this.onOpenDashboard?.('pulse:live');
           return;
@@ -2000,10 +2056,16 @@
         const bgBtn = e.target.closest('button[data-prd-bg-tid]');
         if (bgBtn) {
           e.stopPropagation();
+          const tid = (bgBtn.getAttribute('data-prd-bg-tid') || '').trim();
+          if (!isSafeTaskId(tid)) return;
+          const effBg = this.telemetry?.uiContext?.backgroundTasks || this.telemetry?.backgroundTasks;
+          const bgItem = (effBg?.items || []).find(x => x && x.threadId === tid)
+            || (this.telemetry?.sessionsList || []).find(x => x && x.threadId === tid);
+          if (!bgItem) return;
           this.onJumpSession?.({
-            threadId: bgBtn.getAttribute('data-prd-bg-tid') || '',
-            title: bgBtn.getAttribute('data-prd-bg-title') || '',
-            folderName: bgBtn.getAttribute('data-prd-bg-folder') || ''
+            threadId: bgItem.threadId,
+            title: bgItem.title || '',
+            folderName: bgItem.folderName || ''
           });
           return;
         }
@@ -2051,16 +2113,14 @@
           this.onDockFilesToggle?.(this._dockFilesOpen);
           this.refreshRightDock();
         } else if (act === 'toggle-subs') {
-          const sa = this.telemetry?.subagents || {};
-          const curOpen = this._dockSubsOpen !== null ? this._dockSubsOpen : ((sa.runningCount || 0) + (sa.waitingCount || 0) > 0);
+          const curOpen = this._dockSubsOpen !== null ? this._dockSubsOpen : true;
           this._dockSubsOpen = !curOpen;
           this.refreshRightDock();
         } else if (act === 'open-subs') {
           if (this.onOpenSubagent) this.onOpenSubagent('');
           else this.onOpenDashboard?.('pulse:live');
         } else if (act === 'toggle-bg') {
-          const bg = this.telemetry?.backgroundTasks || {};
-          const curOpen = this._dockBgOpen !== null ? this._dockBgOpen : ((bg.liveCount || 0) > 0);
+          const curOpen = this._dockBgOpen !== null ? this._dockBgOpen : true;
           this._dockBgOpen = !curOpen;
           this.refreshRightDock();
         } else if (act === 'tools') {
@@ -2083,17 +2143,47 @@
         }
       });
 
+      const bgCardRow = t => (t && t.nodeType === 1 ? t : t?.parentElement)?.closest?.('.prd-bg-row[data-st="error"],.prd-bg-row[data-st="stopped"]');
+      dock.addEventListener('pointerover', e => {
+        const row = bgCardRow(e.target);
+        if (!row) return;
+        this.statusCard?.show({ anchor: row, threadId: row.dataset.prdBgTid, status: row.dataset.st, telemetry: this.telemetry, side: 'right', mode: 'hover' });
+      });
+      dock.addEventListener('pointerout', e => {
+        if (this.statusCard?.side !== 'right' || this.statusCard.mode !== 'hover' || !this.statusCard.anchor) return;
+        const rel = e.relatedTarget;
+        if (!rel || !this.statusCard.anchor.contains(rel)) this.statusCard.hide(this.statusCard.anchor);
+      });
+      dock.addEventListener('focusin', e => {
+        const row = bgCardRow(e.target);
+        if (!row) return;
+        this.statusCard?.show({ anchor: row, threadId: row.dataset.prdBgTid, status: row.dataset.st, telemetry: this.telemetry, side: 'right', mode: 'focus' });
+      });
+      dock.addEventListener('focusout', e => {
+        if (this.statusCard?.side !== 'right' || !this.statusCard.anchor) return;
+        const rel = e.relatedTarget;
+        if (!rel || !this.statusCard.anchor.contains(rel)) this.statusCard.hide(this.statusCard.anchor);
+      });
+      dock.addEventListener('pointerdown', () => { if (this.statusCard?.side === 'right') this.statusCard.hide(); });
+      dock.addEventListener('scroll', () => { if (this.statusCard?.side === 'right') this.statusCard.hide(); }, { passive: true, capture: true });
+
       this._dockTickTimer = setInterval(() => {
         if (!this.dockEl || this.dockEl.hidden) return;
+        const nowT = Date.now();
         const s = this.telemetry?.session || {};
         const pomo = this.getPomodoroState();
-        const bgLive = Number(this.telemetry?.backgroundTasks?.liveCount || 0) > 0;
-        if (s.activeTurn || pomo.active || bgLive) this.refreshRightDockLiveTimers();
+        const hasLiveTimer = Boolean(this.dockEl.querySelector('[data-prd-sub-timer],[data-prd-bg-timer]'));
+        if (s.activeTurn || pomo.active || hasLiveTimer) this.refreshRightDockLiveTimers();
+        if (this._nextSubEvictAt > 0 && nowT >= this._nextSubEvictAt) {
+          this._nextSubEvictAt = 0;
+          this.refreshRightDock();
+        }
         this._dockResetTick = (this._dockResetTick || 0) + 1;
         if (this._dockResetTick % 20 === 0) {
           this.refreshRightDockResetPred();
           const bgSec = this.dockEl.querySelector('[data-prd-bg-sec]');
-          if (bgSec && !bgSec.hidden && !bgLive) this.refreshRightDock();
+          const effBgLive = Number((this.telemetry?.uiContext?.backgroundTasks || this.telemetry?.backgroundTasks)?.liveCount || 0);
+          if (bgSec && !bgSec.hidden && !effBgLive) this.refreshRightDock();
         }
       }, 1000);
     }
@@ -2242,10 +2332,10 @@
         }
       }
       const nowTick = Date.now();
-      this.dockEl.querySelectorAll('[data-prd-bg-timer]').forEach(el => {
+      this.dockEl.querySelectorAll('[data-prd-sub-timer],[data-prd-bg-timer]').forEach(el => {
         const stMs = Number(el.getAttribute('data-start-ms') || 0);
         if (!stMs) return;
-        const sec = Math.max(0, Math.round((nowTick - stMs) / 1000));
+        const sec = Math.max(0, Math.floor((nowTick - stMs) / 1000));
         el.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
       });
     }
@@ -2261,7 +2351,6 @@
       if (!this.dockEl || (on && (!this.rightDock || this._dockOverlayHidden))) return false;
       if (this.dockEl.inert !== on) {
         this.dockEl.inert = on;
-        delete this.dockEl.dataset.peekThrough;
         this.refreshRightDock();
       }
       return true;
@@ -2288,15 +2377,122 @@
       const phase = s.activePhase || 'idle';
       const isBusy = ['thinking', 'tool', 'generating'].includes(phase);
 
+      // Resolve visible-window context (subagents + parallel background sessions + visible main session) for both collapsed tab dot and expanded dock
+      const nowDock = Date.now();
+      const uiCtx = this.telemetry?.uiContext || null;
+      const effIsNewChat = uiCtx ? Boolean(uiCtx.isNewChat) : Boolean(s.isNewChat);
+      const curThreadId = effIsNewChat ? '' : String(uiCtx ? (uiCtx.threadId || '') : (s.threadId || ''));
+      const lockedTid = uiCtx ? '' : String(this.telemetry?.lockedThreadId || '');
+      const sa = uiCtx ? (uiCtx.subagents || null) : (this.telemetry?.subagents || null);
+      const saParentId = String(sa?.parentThreadId || '');
+      const subOwnerOk = !effIsNewChat && Boolean(sa) && (
+        !saParentId || !curThreadId || saParentId === curThreadId || (lockedTid && sa.lockedSubagentId === lockedTid)
+      );
+      const allSubs = subOwnerOk && Array.isArray(sa?.items) ? sa.items.filter(it => it && isSafeTaskId(it.threadId)) : [];
+      const subIdSet = new Set(allSubs.map(it => it.threadId));
+      const subScopeSig = effIsNewChat ? '__new__' : `${saParentId || curThreadId}|${lockedTid}`;
+      if (subScopeSig !== this._lastSubScopeSig) {
+        this._lastSubScopeSig = subScopeSig;
+        this._dockSubsOpen = null;
+        this._subDoneSeen.clear();
+        this._nextSubEvictAt = 0;
+      }
+      let nextEvictAt = 0;
+      const visSubs = [];
+      for (const it of allSubs) {
+        const st = it.status || 'idle';
+        const seenKey = `${subScopeSig}:${it.threadId}`;
+        if (st === 'completed') {
+          const realDoneAt = Number(it.completedAt || it.statusUpdatedAt || 0);
+          let doneAt = realDoneAt > 0 ? realDoneAt : (this._subDoneSeen.get(seenKey) || 0);
+          if (!doneAt) { doneAt = nowDock; this._subDoneSeen.set(seenKey, doneAt); }
+          const evictAt = doneAt + 10000;
+          if (nowDock >= evictAt) continue;
+          if (!nextEvictAt || evictAt < nextEvictAt) nextEvictAt = evictAt;
+          visSubs.push(it);
+        } else if (st === 'running' || st === 'waiting' || (st === 'error' && !it.isStopped)) {
+          this._subDoneSeen.delete(seenKey);
+          visSubs.push(it);
+        } else if (st === 'stopped') {
+          this._subDoneSeen.delete(seenKey);
+          const stopAt = Number(it.stoppedAt || it.statusUpdatedAt || 0);
+          if (!stopAt || (nowDock - stopAt) <= 600000) visSubs.push(it);
+        }
+      }
+      this._nextSubEvictAt = nextEvictAt;
+
+      const bg = uiCtx ? (uiCtx.backgroundTasks || null) : (this.telemetry?.backgroundTasks || null);
+      const curMainId = effIsNewChat ? '' : (uiCtx ? curThreadId : String((subOwnerOk ? saParentId : '') || s.threadId || ''));
+      const hasBgItems = Array.isArray(bg?.items);
+      const visBg = hasBgItems ? bg.items.filter(it => {
+        if (!it || !isSafeTaskId(it.threadId)) return false;
+        if (curMainId && it.threadId === curMainId) return false;
+        if (subIdSet.has(it.threadId)) return false;
+        const st = it.status || 'idle';
+        if (st === 'waiting' || st === 'running' || (st === 'error' && !it.isStopped)) return true;
+        if (st === 'stopped') {
+          const stopAt = Number(it.stoppedAt || it.statusUpdatedAt || it.updatedAt || 0);
+          return !stopAt || (nowDock - stopAt) <= 180000;
+        }
+        if (st === 'completed') {
+          const doneAt = Number(it.completedAt || it.statusUpdatedAt || it.updatedAt || 0);
+          return !doneAt || (nowDock - doneAt) <= 180000;
+        }
+        return false;
+      }) : [];
+
+      const isWaitItem = x => x.status === 'waiting' || (x.status === 'running' && Boolean(x.waitingForInput));
+      const isErrItem = x => x.status === 'error' && !x.isStopped;
+      const isRunItem = x => x.status === 'running' && !x.waitingForInput;
+      const waitSubs = visSubs.filter(isWaitItem).length;
+      const errSubs = visSubs.filter(isErrItem).length;
+      const runSubs = visSubs.filter(isRunItem).length;
+      const liveSubs = waitSubs + runSubs;
+      const waitBg = hasBgItems ? visBg.filter(isWaitItem).length : Number(bg?.waitingCount || 0);
+      const errBg = hasBgItems ? visBg.filter(isErrItem).length : Number(bg?.errorCount || 0);
+      const runBg = hasBgItems ? visBg.filter(isRunItem).length : Number(bg?.runningCount || 0);
+      const liveBg = waitBg + runBg;
+
       const tabDot = this.dockTabEl.querySelector('[data-prdt-dot]');
       if (tabDot) {
-        const bgTop = this.telemetry?.backgroundTasks;
-        const tabPhase = (phase === 'idle' || phase === 'completed')
-          ? (bgTop?.waitingCount > 0 ? 'waiting' : bgTop?.runningCount > 0 ? 'tool' : phase)
-          : phase;
+        const visMain = effIsNewChat
+          ? null
+          : (uiCtx
+              ? ((curThreadId && Array.isArray(this.telemetry?.sessionsList)
+                  ? this.telemetry.sessionsList.find(x => x && x.threadId === curThreadId)
+                  : null) || (uiCtx.status || uiCtx.activePhase || uiCtx.waitingForInput ? uiCtx : null))
+              : s);
+        const mainPhaseRaw = String(visMain?.activePhase || 'idle');
+        const mainStatusRaw = String((uiCtx && visMain?.ownStatus) ? visMain.ownStatus : (visMain?.status || ''));
+        const mainIsStopped = Boolean(visMain?.isStopped || mainStatusRaw === 'stopped');
+        const mainWaiting = Boolean(visMain && !mainIsStopped && (
+          mainStatusRaw === 'waiting' || mainPhaseRaw === 'waiting'
+          || (Boolean(visMain.waitingForInput) && !['completed', 'idle', 'error'].includes(mainStatusRaw))
+        ));
+        const mainBusyPhase = (!visMain || mainIsStopped) ? ''
+          : (['thinking', 'tool', 'generating'].includes(mainPhaseRaw)
+              ? mainPhaseRaw
+              : (mainStatusRaw === 'running' ? 'tool' : ''));
+        const mainErr = Boolean(visMain && !mainIsStopped && (mainStatusRaw === 'error' || mainPhaseRaw === 'error'));
+        const mainRestPhase = (!visMain || mainIsStopped) ? 'idle' : (mainPhaseRaw === 'completed' ? 'completed' : 'idle');
+        const tabPhase = mainWaiting
+          ? 'waiting'
+          : mainBusyPhase
+            ? mainBusyPhase
+            : (waitSubs > 0 || waitBg > 0)
+              ? 'waiting'
+              : (mainErr || errSubs > 0 || errBg > 0)
+                ? 'error'
+                : (runSubs > 0 || runBg > 0)
+                  ? 'tool'
+                  : mainRestPhase;
         tabDot.dataset.phase = tabPhase;
+        this.dockTabEl.dataset.urgent = String(tabPhase === 'waiting' || tabPhase === 'error');
       }
-      if (collapsed) return;
+      if (collapsed) {
+        if (this.statusCard?.side === 'right') this.statusCard.hide();
+        return;
+      }
 
       if (g.dirtyCount > 0 && !gd && Date.now() - this._lastGitFetchAt > 12000) {
         this._lastGitFetchAt = Date.now();
@@ -2368,7 +2564,9 @@
       const phaseEl = this.dockEl.querySelector('[data-prd-phase]');
       const rateEl = this.dockEl.querySelector('[data-prd-rate]');
       const subEl = this.dockEl.querySelector('[data-prd-sub]');
-      const errCount = Number(this.telemetry?.tools?.errorCalls || 0);
+      const errCount = s.isNewChat ? 0 : Number(this.telemetry?.tools?.errorCalls || 0);
+      this.dockEl.toggleAttribute('data-plan', s.turnSteps?.source === 'plan');
+      this.dockEl.toggleAttribute('data-rest', !isBusy);
       const dispPhase = s.waitingForInput ? 'waiting'
         : phase === 'tool' ? 'tool'
         : phase === 'generating' ? 'generating'
@@ -2387,7 +2585,7 @@
                 ? '正在思考'
                 : dispPhase === 'completed'
                   ? '本轮已完成'
-                  : '待命就绪';
+                  : s.isNewChat ? '等待首条消息' : '待命就绪';
       }
       if (rateEl) {
         const showRate = dispPhase === 'generating' && Number(s.speed) > 0;
@@ -2405,7 +2603,7 @@
         subEl.title = resting && !s.isNewChat && s.title ? String(s.title) : detail;
         subEl.textContent = detail;
       }
-      this.orbSpinner?.setState({ phase: dispPhase, speed: s.speed || 0, isLight: this.isLight,
+      this.orbSpinner?.setState({ phase: s.turnSteps?.source === 'plan' ? 'idle' : dispPhase, speed: s.speed || 0, isLight: this.isLight,
         accent: this.chromaSync === false ? null : this.themeAccent });
 
       const ts = s.turnSteps || { items: [], doneCount: 0, totalCount: 0, progressPercent: 0 };
@@ -2439,15 +2637,20 @@
       }
       if (stepsBox) {
         stepsBox.hidden = !showSteps;
+        if (!showSteps && stepsBox._lastHtml) { stepsBox.replaceChildren(); stepsBox._lastHtml = ''; }
+        const lblEl = this.dockEl.querySelector('[data-prd-prog-lbl]');
+        if (lblEl) lblEl.textContent = ts.source === 'plan' ? '执行计划' : '最近步骤';
         if (showSteps) {
-          const nextSHtml = ts.items.slice(-4).map(st => {
-            const sym = st.status === 'done'
-              ? `<span class="prds-ok">${ic('check', 10)}</span>`
-              : st.status === 'error'
-                ? `<span class="prds-err">!</span>`
-                : st.status === 'waiting'
-                  ? `<span class="prds-wait"></span>`
-                  : `<span class="prds-act"></span>`;
+          let dockItems;
+          if (ts.source === 'plan') {
+            const ai = ts.items.findIndex(x => x.status === 'active' || x.status === 'waiting');
+            const start = ai < 0 ? Math.max(0, ts.items.length - 6) : Math.max(0, Math.min(ts.items.length - 6, ai - 2));
+            dockItems = ts.items.slice(start, start + 6);
+          } else {
+            dockItems = ts.items.slice(-4);
+          }
+          const nextSHtml = dockItems.map(st => {
+            const sym = stepBadge(st.status,true);
             return `<div class="prd-srow" data-st="${esc(st.status)}">${sym}<span title="${esc(st.label)}">${esc(st.label)}</span></div>`;
           }).join('');
           if (stepsBox._lastHtml !== nextSHtml) { stepsBox._lastHtml = nextSHtml; stepsBox.innerHTML = nextSHtml; }
@@ -2456,60 +2659,97 @@
 
       const toolsEl = this.dockEl.querySelector('[data-prd-tools]');
       if (toolsEl) {
-        const tc = Number(this.telemetry?.tools?.totalCalls || 0);
+        const tc = s.isNewChat ? 0 : Number(this.telemetry?.tools?.totalCalls || 0);
         toolsEl.textContent = errCount > 0 ? `工具调用 ${tc} · 失败 ${errCount}` : `工具调用 ${tc}`;
       }
       this.refreshRightDockLiveTimers();
 
-      const dockStIc = {
-        running: '<svg class="prd-st-ic is-run" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.4" stroke="currentColor" stroke-width="1.3" stroke-opacity="0.24"/><path class="prd-st-arc" d="M8 2.6a5.4 5.4 0 0 1 4.68 2.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="8" r="1.7" fill="currentColor"/></svg>',
-        waiting: '<svg class="prd-st-ic is-wait" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><polygon points="8,2.2 13.8,8 8,13.8 2.2,8" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/></svg>',
-        error: '<svg class="prd-st-ic is-err" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" stroke-opacity="0.32"/><path d="M8 4.8v4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/><circle cx="8" cy="11.3" r="0.95" fill="currentColor"/></svg>',
-        completed: '<svg class="prd-st-ic is-ok" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.6 8.5 6.6 11.4 12.5 5.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+      const dockStIc = window.__CodexPulseIcons.statusBubbles;
+      const fmtMmSs = ms => {
+        const sec = Math.max(0, Math.floor(ms / 1000));
+        return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+      };
+      const resolveElapsedHtml = (it, st, nowMs, liveAttr, isSub) => {
+        const startMs = Number(it.turnStartedAt || it.activeTurnStartedAt || (isSub ? it.startedAt : 0) || 0);
+        if (st === 'running' || st === 'waiting') {
+          if (startMs > 0) return `<span ${liveAttr} data-start-ms="${startMs}">${fmtMmSs(Math.max(0, nowMs - startMs))}</span>`;
+          if (isSub && Number.isFinite(it.durationMs) && it.durationMs > 0) return `<span>${fmtMmSs(it.durationMs)}</span>`;
+          return '';
+        }
+        if (st === 'completed' || st === 'error' || st === 'stopped') {
+          const endMs = st === 'completed'
+            ? Number(it.completedAt || it.lastExecEventAt || it.statusUpdatedAt || 0)
+            : st === 'error'
+              ? Number(it.failedAt || it.failureDetail?.eventAt || it.lastExecEventAt || it.statusUpdatedAt || 0)
+              : Number(it.stoppedAt || it.lastExecEventAt || it.statusUpdatedAt || 0);
+          if (startMs > 0 && endMs >= startMs) return `<span data-frozen="1">${fmtMmSs(endMs - startMs)}</span>`;
+          if (isSub && Number.isFinite(it.durationMs) && it.durationMs > 0) return `<span data-frozen="1">${fmtMmSs(it.durationMs)}</span>`;
+        }
+        return '';
       };
 
-      // Right Dock Live Subagent Strip (hidden when 0 subagents; auto-open when any running/waiting)
-      const sa = this.telemetry?.subagents || null;
+      // Right Dock Subagent Tasks (current visible conversation only, hierarchical 2-line cards, 10s completion eviction)
       const subSec = this.dockEl.querySelector('[data-prd-sub-sec]');
       const subList = this.dockEl.querySelector('[data-prd-sub-list]');
       if (subSec && subList) {
-        const totalSubs = Number(sa?.totalCount || 0);
-        const liveSubs = (sa?.runningCount || 0) + (sa?.waitingCount || 0);
-        const curParentId = String(sa?.parentThreadId || s.threadId || '');
-        if (curParentId !== this._lastSubParentId || totalSubs <= 0 || (liveSubs > 0 && this._lastLiveSubs === 0)) {
-          this._dockSubsOpen = null;
-        }
-        this._lastSubParentId = curParentId;
-        this._lastLiveSubs = liveSubs;
-        subSec.hidden = totalSubs <= 0;
-        if (totalSubs > 0) {
-          const isOpen = this._dockSubsOpen !== null ? this._dockSubsOpen : liveSubs > 0;
+        const totalSubs = subOwnerOk ? Math.max(Number(sa?.totalCount || 0), allSubs.length) : 0;
+        if (visSubs.length <= 0) this._dockSubsOpen = null;
+        subSec.hidden = visSubs.length <= 0;
+        if (visSubs.length > 0) {
+          const isOpen = this._dockSubsOpen !== null ? this._dockSubsOpen : true;
           subSec.dataset.open = String(isOpen);
           subSec.dataset.live = String(liveSubs > 0);
+          subSec.dataset.urgent = String(waitSubs > 0 || errSubs > 0);
           const togBtn = subSec.querySelector('[data-prd-act="toggle-subs"]');
           if (togBtn) togBtn.setAttribute('aria-expanded', String(isOpen));
           const bdg = subSec.querySelector('[data-prd-sub-badge]');
           if (bdg) {
-            bdg.innerHTML = liveSubs > 0 ? `<i class="prd-live-dot"></i><span>${liveSubs}/${totalSubs}</span>` : `<span>${totalSubs}</span>`;
-            bdg.title = liveSubs > 0 ? `${liveSubs} 个子代理运行中 / 共 ${totalSubs} 个` : `共 ${totalSubs} 个子代理`;
+            bdg.innerHTML = liveSubs > 0 ? `<i class="prd-live-dot"></i><span>${liveSubs}/${visSubs.length}</span>` : `<span>${visSubs.length}</span>`;
+            bdg.title = liveSubs > 0 ? `${liveSubs} 个子代理运行中 / 当前展示 ${visSubs.length} 个` : `当前展示 ${visSubs.length} 个子代理任务`;
             bdg.dataset.live = String(liveSubs > 0);
+          }
+          const subAl = subSec.querySelector('[data-prd-sub-alert]');
+          if (subAl) {
+            const tone = waitSubs > 0 ? 'wait' : errSubs > 0 ? 'err' : liveSubs > 0 ? 'run' : (visSubs.some(x => x.status === 'completed') ? 'ok' : 'stop');
+            const alHtml = waitSubs > 0 ? `${dockStIc.waiting}<span>${waitSubs}</span>`
+              : errSubs > 0 ? `${dockStIc.error}<span>${errSubs}</span>`
+              : liveSubs > 0 ? dockStIc.running
+              : tone === 'ok' ? dockStIc.completed : dockStIc.stopped;
+            const alTip = waitSubs > 0 ? `${waitSubs} 个子代理等待确认`
+              : errSubs > 0 ? `${errSubs} 个子代理执行失败`
+              : liveSubs > 0 ? `${liveSubs} 个子代理运行中`
+              : tone === 'ok' ? '子代理刚完成' : '子代理已停止';
+            subAl.hidden = false;
+            subAl.dataset.tone = tone;
+            subAl.title = alTip;
+            subAl.setAttribute('aria-label', alTip);
+            if (subAl._lastHtml !== alHtml) { subAl._lastHtml = alHtml; subAl.innerHTML = alHtml; }
           }
           const cEl = subSec.querySelector('[data-prd-sub-cost]');
           if (cEl) cEl.textContent = sa.totalCostUsd >= 0.005 ? fmtCost(sa.totalCostUsd, this.currency) : '';
           subList.hidden = !isOpen;
           if (isOpen) {
-            const topItems = (sa.items || []).slice(0, 4);
+            const topItems = visSubs.slice(0, 6);
             const nextSubHtml = topItems.map(it => {
               const st = it.status || 'idle';
-              const subMetaHtml = (st === 'running' && activeAction(it))
-                ? esc(activeAction(it))
-                : (st === 'waiting' ? dockStIc.waiting : (st === 'error' ? dockStIc.error : esc(fmtCost(it.costUsd || 0, this.currency))));
-              const label = it.shortPath && it.shortPath !== it.nickname ? `${it.nickname} · ${it.shortPath}` : (it.nickname || it.shortPath || '子代理');
+              const depth = Math.max(1, Math.min(4, Number(it.depth || 1)));
+              const fallbackName = it.nickname || it.shortPath || '子代理';
+              const goalLine = (typeof it.taskGoal === 'string' && it.taskGoal.trim()) ? it.taskGoal.trim() : fallbackName;
+              const actTxt = st === 'running'
+                ? (activeAction(it) || (it.activePhase === 'thinking' ? '正在思考' : it.activePhase === 'generating' ? '生成回复' : '正在执行'))
+                : st === 'waiting'
+                  ? (activeAction(it) || '等待确认')
+                  : st === 'error'
+                    ? ((it.failureDetail?.step && it.failureDetail.step.length <= 24) ? it.failureDetail.step : '执行失败')
+                    : st === 'completed'
+                      ? '已完成'
+                      : '已停止';
+              const durHtml = resolveElapsedHtml(it, st, nowDock, 'data-prd-sub-timer', true);
+              const tip = `${goalLine} · ${fallbackName}${it.model ? ` · ${it.model}` : ''} · ${actTxt}`;
               return `
-                <button type="button" class="prd-sub-row" data-prd-sub-id="${esc(it.threadId || '')}" data-st="${esc(st)}" title="${esc(label)} · ${esc(it.model || '')} · 上下文 ${Math.round(it.contextPercent || 0)}%">
-                  <i class="prd-sub-dot" data-st="${esc(st)}"></i>
-                  <span class="prd-sub-name">${esc(label)}</span>
-                  <span class="prd-sub-meta">${subMetaHtml}</span>
+                <button type="button" class="prd-sub-row" data-prd-sub-id="${esc(it.threadId)}" data-st="${esc(st)}" data-depth="${depth}" title="${esc(tip)}">
+                  <span class="prd-sub-l1">${dockStIc[st] || dockStIc.stopped}<span class="prd-sub-goal">${esc(goalLine)}</span></span>
+                  <span class="prd-sub-l2"><span class="prd-sub-act">${esc(actTxt)}</span>${durHtml ? `<span class="prd-sub-sep">·</span>${durHtml}` : ''}</span>
                 </button>`;
             }).join('') + `
               <button type="button" class="prd-sub-more" data-prd-act="open-subs">
@@ -2520,27 +2760,19 @@
         }
       }
 
-      // Right Dock Parallel Background Sessions Strip (0px hidden when no other active/recent sessions)
-      const bg = this.telemetry?.backgroundTasks || null;
+      // Right Dock Parallel Background Sessions Strip (0px hidden when no other active/recent sessions; independent from subagents)
       const bgSec = this.dockEl.querySelector('[data-prd-bg-sec]');
       const bgList = this.dockEl.querySelector('[data-prd-bg-list]');
       if (bgSec && bgList) {
-        const nowBg = Date.now();
-        const visBg = (bg?.items || []).filter(it =>
-          it.status === 'waiting' || it.status === 'running' || it.status === 'error'
-          || (it.status === 'completed' && (!it.updatedAt || (nowBg - it.updatedAt) <= 180000))
-        );
-        const liveBg = visBg.filter(it => it.status === 'running' || it.status === 'waiting').length;
-        const waitBg = visBg.filter(it => it.status === 'waiting').length;
-        const errBg = visBg.filter(it => it.status === 'error').length;
         if (visBg.length <= 0 || (liveBg > 0 && this._lastBgLive === 0) || (waitBg > this._lastBgUrgent)) {
           this._dockBgOpen = null;
         }
         this._lastBgLive = liveBg;
         this._lastBgUrgent = waitBg;
         bgSec.hidden = visBg.length <= 0;
+        if (bgSec.hidden && this.statusCard?.side === 'right') this.statusCard.hide();
         if (visBg.length > 0) {
-          const isOpen = this._dockBgOpen !== null ? this._dockBgOpen : liveBg > 0;
+          const isOpen = this._dockBgOpen !== null ? this._dockBgOpen : true;
           bgSec.dataset.open = String(isOpen);
           bgSec.dataset.urgent = String(waitBg > 0 || errBg > 0);
           bgSec.dataset.live = String(liveBg > 0);
@@ -2553,15 +2785,15 @@
           }
           const alEl = bgSec.querySelector('[data-prd-bg-alert]');
           if (alEl) {
-            const tone = waitBg > 0 ? 'wait' : errBg > 0 ? 'err' : liveBg > 0 ? 'run' : 'ok';
+            const tone = waitBg > 0 ? 'wait' : errBg > 0 ? 'err' : liveBg > 0 ? 'run' : (visBg.some(x => x.status === 'completed') ? 'ok' : 'stop');
             const alHtml = waitBg > 0 ? `${dockStIc.waiting}<span>${waitBg}</span>`
               : errBg > 0 ? `${dockStIc.error}<span>${errBg}</span>`
               : liveBg > 0 ? dockStIc.running
-              : dockStIc.completed;
+              : tone === 'ok' ? dockStIc.completed : dockStIc.stopped;
             const alTip = waitBg > 0 ? `${waitBg} 个后台会话等待确认`
-              : errBg > 0 ? `${errBg} 个后台会话出现异常`
+              : errBg > 0 ? `${errBg} 个后台会话执行失败`
               : liveBg > 0 ? `${liveBg} 个后台会话运行中`
-              : '后台会话刚完成';
+              : tone === 'ok' ? '后台会话刚完成' : '后台会话已停止';
             alEl.hidden = false;
             alEl.dataset.tone = tone;
             alEl.title = alTip;
@@ -2569,25 +2801,31 @@
             if (alEl._lastHtml !== alHtml) { alEl._lastHtml = alHtml; alEl.innerHTML = alHtml; }
           }
           bgList.hidden = !isOpen;
+          if (!isOpen && this.statusCard?.side === 'right') this.statusCard.hide();
           if (isOpen) {
-            const stTipMap = { waiting: '等待确认', error: '执行异常', completed: '刚完成', running: '运行中' };
+            const stTipMap = { waiting: '等待确认', error: '执行失败', completed: '刚完成', stopped: '已停止', running: '运行中' };
+            // Only mirror confirmed unread marks from a matching sidebar thread.
+            const threadKey = id => String(id || '').toLowerCase().replace(/^local:/, '');
+            const unread = new Set();
+            for (const badge of document.querySelectorAll('[data-app-action-sidebar-thread-row] > .pulse-sb-badge[data-unread="true"]')) {
+              const row = badge.parentElement.dataset;
+              unread.add(threadKey(row.sidebarArchiveThreadId || row.appActionSidebarThreadId));
+            }
             const nextBgHtml = visBg.slice(0, 4).map(it => {
               const st = it.status || 'running';
-              const startMs = Number(it.activeTurnStartedAt || 0);
-              const elapsedSec = startMs ? Math.max(0, Math.round((nowBg - startMs) / 1000)) : 0;
-              const elapsedStr = startMs ? `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, '0')}` : '';
-              const metaHtml = st === 'running'
-                ? `${startMs ? `<span data-prd-bg-timer data-start-ms="${startMs}">${elapsedStr}</span>` : ''}${dockStIc.running}`
-                : (dockStIc[st] || dockStIc.running);
+              const durHtml = resolveElapsedHtml(it, st, nowDock, 'data-prd-bg-timer', false);
+              const metaHtml = `${durHtml}${dockStIc[st] || dockStIc.stopped}`;
               const tip = `${it.folderName ? `[${it.folderName}] ` : ''}${it.title || '后台会话'} · ${stTipMap[st] || '运行中'}${activeAction(it) ? ` · ${activeAction(it)}` : ''}（点击切换）`;
+              const tipAttr = (st === 'error' || st === 'stopped') ? `aria-label="${esc(tip)}"` : `title="${esc(tip)}"`;
               return `
-                <button type="button" class="prd-bg-row" data-prd-bg-tid="${esc(it.threadId || '')}" data-prd-bg-title="${esc(it.title || '')}" data-prd-bg-folder="${esc(it.folderName || '')}" data-st="${esc(st)}" title="${esc(tip)}">
+                <button type="button" class="prd-bg-row" data-prd-bg-tid="${esc(it.threadId)}" data-prd-bg-title="${esc(it.title || '')}" data-prd-bg-folder="${esc(it.folderName || '')}" data-st="${esc(st)}" ${tipAttr}>
                   <span class="prd-bg-name">${esc(it.title || '后台会话')}</span>
-                  <span class="prd-bg-meta">${metaHtml}${ic('chevronRight', 10)}</span>
+                  <span class="prd-bg-meta" data-unread="${unread.has(threadKey(it.threadId))}">${metaHtml}${ic('chevronRight', 10)}</span>
                 </button>`;
             }).join('');
             if (bgList._lastHtml !== nextBgHtml) { bgList._lastHtml = nextBgHtml; bgList.innerHTML = nextBgHtml; }
           }
+          if (this.statusCard?.side === 'right') this.statusCard.syncTelemetry(this.telemetry);
         }
       }
 
@@ -2628,9 +2866,10 @@
       }
       quota('quota', ww || w5);
       const tier = getCtxTier(ctxPct);
-      const tone = tier === 'boil' || tier === 'max' ? 'crit' : tier === 'warm' ? 'warn' : 'cyan';
+      const tone = ctxPct >= 75 ? 'neutral' : 'cyan';
+      this.dockEl.toggleAttribute('data-ctx-note', ctxPct >= 75 && Boolean(this.ctxGuardEl?.hidden) && this._guardDismissedMap.has(String(s.threadId || s.title || 'active')));
       box('context', '上下文已用比例，点击查看构成和压缩选项', '上下文', Math.round(ctxPct) + '%', ctxPct, tone).dataset.ctxTier = tier;
-      box('cache', '缓存命中率，点击查看生成速度和最近操作', '缓存命中', Math.round(cachePct) + '%', cachePct, 'ok');
+      box('cache', '缓存命中率，点击查看生成速度和最近操作', '缓存命中', s.isNewChat ? '—' : Math.round(cachePct) + '%', cachePct, 'ok');
       this.refreshRightDockResetPred(w5, ww);
       this.syncTurnProgressCard();
     }
@@ -2713,7 +2952,7 @@
           return;
         }
         if (btn.hasAttribute('data-pv-compact')) {
-          this.insertCompactCommand(btn);
+          this.triggerManualCompact('popover', this._popoverCompactCapture);
           return;
         }
         if (btn.hasAttribute('data-pv-gitfile')) {
@@ -2837,6 +3076,32 @@
       return true;
     }
 
+    triggerManualCompact(source = 'optics', captured = null) {
+      return this.onManualCompact?.({ source, captured });
+    }
+
+    syncManualCompactUi() {
+      const st = this.getManualCompactState?.() || { status: 'idle', label: '立即压缩', busy: false };
+      const label = st.label || '立即压缩';
+      const busy = Boolean(st.busy);
+      const status = st.status || 'idle';
+      const gBtn = this.ctxGuardEl?.querySelector('button[data-cg-act="compact"]');
+      if (gBtn) {
+        if (gBtn.textContent !== label) gBtn.textContent = label;
+        gBtn.setAttribute('aria-busy', String(busy));
+        gBtn.dataset.compactState = status;
+      }
+      if (this.openKind === 'context' && this.pop && !this.pop.hidden) {
+        const pBtn = this.pop.querySelector('button[data-pv-compact]');
+        if (pBtn) {
+          const sp = pBtn.querySelector('span');
+          if (sp && sp.textContent !== label) sp.textContent = label;
+          pBtn.setAttribute('aria-busy', String(busy));
+          pBtn.dataset.compactState = status;
+        }
+      }
+    }
+
     attachToSideComposer(sideCompEl, sideTid = '') {
       this.sideCompEl = sideCompEl || null;
       this.sideThreadId = sideTid || '';
@@ -2937,11 +3202,20 @@
       this.syncSideFit();
     }
 
+    composerFooter(el) {
+      return el.querySelector('.row-start-2') || el.querySelector('[class*="ComposerLayoutFooter-"] > div:last-child');
+    }
+
+    gitBarMount(el) {
+      const wrap = el.closest('[class*="ComposerLayoutRoot-"]') || el.parentElement;
+      if (!wrap || wrap.querySelector('.context-tabs')) return null;
+      return el.closest('[data-codex-composer-root]') || el;
+    }
+
     attachToComposer(composerEl) {
       if (!composerEl) return false;
       this.composerEl = composerEl;
-      const footerRow = composerEl.querySelector('.row-start-2')
-        || composerEl.querySelector('[class*="ComposerLayoutFooter-"] > div:last-child');
+      const footerRow = this.composerFooter(composerEl);
       if (footerRow) {
         if (!this.inlineHost || !this.inlineHost.isConnected || this.inlineHost.parentElement !== footerRow) {
           this.inlineHost?.remove();
@@ -2966,12 +3240,11 @@
       this.syncInlineFit();
 
       // Optional Top Composer Workspace & Git Branch Bar (skip if Codex already shows native .context-tabs!)
-      const rootWrap = composerEl.closest('[class*="ComposerLayoutRoot-"]') || composerEl.parentElement;
       // Keep Git outside the native drop zone. It shares the left part of the
       // progress rail visually without becoming part of the editor or its portal.
-      const mount = composerEl.closest('[data-codex-composer-root]') || composerEl;
-      const insertParent = mount.parentElement;
-      if (insertParent && rootWrap && !rootWrap.querySelector('.context-tabs')) {
+      const mount = this.gitBarMount(composerEl);
+      const insertParent = mount?.parentElement;
+      if (insertParent) {
         if (!this.gitBar || !this.gitBar.isConnected || this.gitBar.parentElement !== insertParent) {
           this.gitBar?.remove();
           document.querySelectorAll('#pulse-composer-gitbar').forEach(n => n.remove());
@@ -3093,8 +3366,11 @@
       if (!gd || typeof gd !== 'object') return false;
       const s = tel?.session || {};
       const curTid = s.isNewChat ? '' : String(s.threadId || '');
-      if (!curTid) return false;
-      if (checkThread && gd.threadId && gd.threadId !== curTid) return false;
+      // Project home has no thread. Only accept its own requested, host-resolved
+      // repository stats. Never inherit a conversation's diff or a session cwd.
+      if (s.isNewChat) {
+        if (!tel.git?.cwd || gd.threadId || !gd.reqId || gd.reqId !== this._gitDiffReqId) return false;
+      } else if (!curTid || (checkThread && gd.threadId && gd.threadId !== curTid)) return false;
       const g = tel?.git || {};
       const gCwd = this._normCwd(g.cwd || s.cwd);
       const gdCwd = this._normCwd(gd.cwd);
@@ -3184,20 +3460,34 @@
       const prevBranch = String(this.telemetry?.git?.branch || '');
       const nextBranch = String(tel?.git?.branch || '');
       const threadSwitched = nextTid !== this._lastThreadId && Boolean(this._lastThreadId || nextTid);
-      // A completed snapshot can be replayed indefinitely. Only a live transition gets a grace period.
-      if (threadSwitched || nextPhase !== 'completed') {
-        clearTimeout(this._turnDoneTimer);
-        this._turnDoneTimer = 0;
-      } else if (['thinking', 'tool', 'generating'].includes(prevPhase)) {
-        this._turnDoneTimer = setTimeout(() => {
-          this._turnDoneTimer = 0;
-          this.syncTurnProgressCard();
-        }, 3000);
+      // Persist completed card as auto-collapsed summary until dismissed, new turn, idle or thread switch.
+      const prevBusy = ['thinking', 'tool', 'generating'].includes(prevPhase);
+      const nextBusy = ['thinking', 'tool', 'generating'].includes(nextPhase);
+      clearTimeout(this._turnDoneTimer);
+      this._turnDoneTimer = 0;
+      if (threadSwitched || nextPhase === 'idle') {
+        this._turnDoneSummaryActive = false;
+        this._turnCardDismissed = false;
+        this._turnCardUserCollapsed = null;
+        this._ptpStickBottom = true;
+      } else if (nextBusy && !prevBusy) {
+        this._turnDoneSummaryActive = false;
+        this._turnCardDismissed = false;
+        this._turnCardUserCollapsed = null;
+        this._ptpStickBottom = true;
+      } else if (prevBusy && nextPhase === 'completed') {
+        this._turnDoneSummaryActive = true;
+        this._turnCardDismissed = false;
+        this._turnCardUserCollapsed = null;
       }
       const repoChanged = prevCwd !== nextCwd || Boolean(prevBranch && nextBranch && prevBranch !== nextBranch);
       if (threadSwitched || repoChanged) {
         const sameRepo = this._isGitDiffMatch(this.gitDiffData, tel, false);
-        if (!sameRepo) this._clearGitDiff();
+        if (!sameRepo) {
+          this._clearGitDiff();
+          // Don't throttle a project transition with the previous view's request.
+          if (nextTid === '__new__' || this._lastThreadId === '__new__') this._lastGitFetchAt = 0;
+        }
         this._clearFileDiff();
         if (this.openKind === 'git' && !sameRepo) this.closePopover();
         if (threadSwitched && this._dockAutoCollapsed && this._dockTempPeek) {
@@ -3223,6 +3513,7 @@
       this.refreshRightDock();
       this.syncTurnProgressCard();
       if (this.openKind) this.renderPopoverContent();
+      this.syncManualCompactUi();
     }
 
     clearTurnCardAnchor() {
@@ -3245,7 +3536,9 @@
         }
         return r.height > 60 || (el.scrollHeight > 60 && getComputedStyle(el).display !== 'none');
       });
-      const shouldShow = Boolean(this.showTurnCard && !this.isRightDockShowingSteps() && tr && tr.parentElement && ts.items?.length && (isBusy || this._turnDoneTimer));
+      const isPlan = ts.source === 'plan';
+      const doneSummary = !isBusy && Boolean(this._turnDoneSummaryActive);
+      const shouldShow = Boolean(this.showTurnCard && !this._turnCardDismissed && tr && tr.parentElement && ts.items?.length && (isBusy || doneSummary));
 
       if (!shouldShow) {
         if (this.turnCardEl) this.turnCardEl.hidden = true;
@@ -3257,7 +3550,7 @@
       let scroller = hostParent;
       while (scroller && scroller !== document.body && scroller !== document.documentElement) {
         const oy = getComputedStyle(scroller).overflowY;
-        if ((oy === 'auto' || oy === 'scroll') && scroller.scrollHeight > scroller.clientHeight + 2) break;
+        if (oy === 'auto' || oy === 'scroll') break;
         scroller = scroller.parentElement;
       }
       const wasAtBottom = Boolean(scroller && scroller !== document.body && scroller !== document.documentElement && (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop) <= 28);
@@ -3269,8 +3562,13 @@
         document.querySelectorAll('#pulse-turn-progress').forEach(n => n.remove());
         const card = document.createElement('section');
         card.id = 'pulse-turn-progress';
-        card.setAttribute('aria-label', '本轮任务进度');
+        card.setAttribute('aria-label', '本轮执行计划');
         card.addEventListener('click', e => {
+          if (e.target.closest('[data-ptp-dismiss]')) {
+            this._turnCardDismissed = true;
+            this.syncTurnProgressCard();
+            return;
+          }
           if (e.target.closest('[data-ptp-toggle]')) {
             const curCollapsed = card.dataset.collapsed === '1';
             this._turnCardUserCollapsed = !curCollapsed;
@@ -3290,7 +3588,7 @@
       else if (this.turnCardEl.style.getPropertyValue('--cp-turn-card-maxw')) this.turnCardEl.style.removeProperty('--cp-turn-card-maxw');
       const vh = window.innerHeight || 800, hR = hostParent.getBoundingClientRect();
       const availH = Math.max(0, (hR.height > 120 ? hR.height : vh) - (compR?.height || 120) - 120);
-      const autoCol = vh <= 600 || availH < 140;
+      const autoCol = doneSummary || vh <= 600 || availH < 140;
       const collapsed = this._turnCardUserCollapsed !== null ? this._turnCardUserCollapsed : autoCol;
       this._turnCardCollapsed = collapsed;
       const onMainPets = document.documentElement.hasAttribute('data-pulse-main-pets');
@@ -3301,53 +3599,48 @@
         ? Math.max(12, Math.round(petClear - gitH))
         : ((vh <= 700 || collapsed) ? 12 : 14);
       setCardVar('--cp-ptp-mb', `${cardMb}px`);
-      const maxH = Math.max(108, Math.min(250, Math.floor(Math.max(120, availH * 0.48))));
+      const activeItem = ts.items.find(x => x.status === 'active' || x.status === 'waiting') || ts.items[ts.items.length - 1];
+      const footText = (!collapsed && (isBusy || (isPlan && ts.liveAction))) ? (ts.liveAction || activeItem?.label || '') : '';
+      const maxH = Math.max(108, Math.min(286, Math.floor(Math.max(120, availH * 0.50))));
       setCardVar('--cp-ptp-maxh', `${maxH}px`);
-      setCardVar('--cp-ptp-list-maxh', `${Math.max(64, maxH - 58)}px`);
+      setCardVar('--cp-ptp-list-maxh', `${Math.max(56, maxH - (footText ? 74 : 42))}px`);
       this.turnCardEl.hidden = false;
       this.turnCardEl.dataset.compactV = (vh <= 700 || availH < 260) ? '1' : '0';
       this.turnCardEl.dataset.autoCollapsed = (this._turnCardUserCollapsed === null && autoCol) ? '1' : '0';
       this.turnCardEl.dataset.collapsed = collapsed ? '1' : '0';
-      if (wasAtBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
-      const activeItem = ts.items.find(x => x.status === 'active' || x.status === 'waiting') || ts.items[ts.items.length - 1];
+      this.turnCardEl.dataset.doneSummary = doneSummary ? '1' : '0';
+      this.turnCardEl.dataset.planMode = isPlan ? '1' : '0';
       const fmtDur = ms => !Number.isFinite(ms) ? '' : (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`);
-      const spinSvg = `<svg class="ptp-spin" width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.3" stroke-opacity="0.24"/><path d="M8 2.2a5.8 5.8 0 0 1 5.1 3" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><circle cx="8" cy="8" r="2.1" fill="currentColor"/></svg>`;
-      const doneSvg = `<svg class="ptp-done-svg" width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5 6.6 11.6 12.8 5.2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-      const waitSvg = `<svg class="ptp-wait-svg" width="12" height="12" viewBox="0 0 16 16" fill="none"><polygon points="8,2.2 13.8,8 8,13.8 2.2,8" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="8" r="1.6" fill="currentColor"/></svg>`;
-      const errSvg = `<svg class="ptp-err-svg" width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M8 3.5v5.2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/><circle cx="8" cy="11.8" r="1" fill="currentColor"/></svg>`;
-      const collapsedIcon = !activeItem ? doneSvg : activeItem.status === 'done' ? doneSvg : activeItem.status === 'error' ? errSvg : activeItem.status === 'waiting' ? waitSvg : spinSvg;
+      const collapsedIcon = stepBadge(doneSummary || !activeItem ? 'done' : activeItem.status);
+      const inlineLabel = doneSummary ? `已完成 ${ts.doneCount}/${ts.totalCount} · 展开回看` : (activeItem?.label || '');
       const nextHtml = `
         <div class="ptp-head">
           <span class="ptp-title">
-            ${collapsed ? `<span class="ptp-ic" style="background:transparent">${collapsedIcon}</span>` : ''}
-            <strong>执行轨</strong>
-            <span class="ptp-badge" title="最近步骤的完成情况，不代表整个任务的进度">${ts.doneCount} / ${ts.totalCount}</span>
-            ${collapsed && activeItem ? `<span class="ptp-cur-inline">${esc(activeItem.label)}</span>` : `<span>${isBusy ? '进行中' : '已完成'}</span>`}
+            ${collapsed ? `<span class="ptp-ic">${collapsedIcon}</span>` : ''}
+            <strong>${isPlan ? '执行计划' : '执行步骤'}</strong>
+            <span class="ptp-badge" title="优先展示执行计划，无显式计划时回退工具步骤">${ts.doneCount} / ${ts.totalCount}</span>
+            ${collapsed && inlineLabel ? `<span class="ptp-cur-inline">${esc(inlineLabel)}</span>` : `<span>${isBusy ? '进行中' : '已完成'}</span>`}
           </span>
           <div class="ptp-head-r">
             <span class="ptp-hrail"><i style="width:${clamp(ts.progressPercent, 8, 100)}%"></i></span>
             <button type="button" class="ptp-toggle" data-ptp-toggle aria-label="${collapsed ? '展开' : '收起'}">${ic('chevronDown', 13)}</button>
+            ${doneSummary ? `<button type="button" class="ptp-dismiss" data-ptp-dismiss aria-label="关闭计划摘要">${ic('x', 12)}</button>` : ''}
           </div>
         </div>
         ${collapsed ? '' : `
           <div class="ptp-list">
-            ${ts.items.map(it => {
-              const icon = it.status === 'done' ? doneSvg
-                : it.status === 'error' ? errSvg
-                : it.status === 'waiting' ? waitSvg
-                : spinSvg;
-              return `
-                <div class="ptp-item" data-st="${esc(it.status)}">
-                  <span class="ptp-ic">${icon}</span>
-                  <span class="ptp-txt" title="${esc(it.label)}">${esc(it.label)}</span>
-                  ${it.durationMs != null ? `<span class="ptp-dur">${fmtDur(it.durationMs)}</span>` : ''}
-                </div>`;
-            }).join('')}
-          </div>`}
+            ${ts.items.map(it => `
+              <div class="ptp-item" data-st="${esc(it.status)}">
+                <span class="ptp-ic">${stepBadge(it.status)}</span>
+                <span class="ptp-txt" title="${esc(it.label)}">${esc(it.label)}</span>
+                ${it.durationMs != null ? `<span class="ptp-dur">${fmtDur(it.durationMs)}</span>` : ''}
+              </div>`).join('')}
+          </div>
+          ${footText ? `<div class="ptp-foot"><span title="${esc(footText)}">${esc(footText)}</span><span>›</span></div>` : ''}`}
       `;
       const prevList = this.turnCardEl.querySelector('.ptp-list');
       const prevScroll = prevList ? prevList.scrollTop : null;
-      const itemSig = `${ts.items.length}:${ts.doneCount}:${activeItem?.label || ''}:${activeItem?.status || ''}`;
+      const itemSig = `${isPlan ? 'p' : 't'}:${ts.items.length}:${ts.doneCount}:${activeItem?.label || ''}:${activeItem?.status || ''}:${doneSummary ? 1 : 0}`;
       const htmlChanged = this.turnCardEl._lastHtml !== nextHtml;
       if (htmlChanged) {
         this.turnCardEl._lastHtml = nextHtml;
@@ -3359,22 +3652,51 @@
           if (!listEl._ptpScrollBound) {
             listEl._ptpScrollBound = true;
             listEl.addEventListener('scroll', () => {
-              this._ptpStickBottom = (listEl.scrollHeight - listEl.clientHeight - listEl.scrollTop) <= 12;
+              if (listEl._ptpProgTop != null && Math.abs(listEl.scrollTop - listEl._ptpProgTop) <= 2) {
+                listEl._ptpProgTop = null;
+                return;
+              }
+              listEl._ptpProgTop = null;
+              if (this.turnCardEl?.dataset.planMode === '1') {
+                const actEl = listEl.querySelector('.ptp-item[data-st="active"], .ptp-item[data-st="waiting"]');
+                if (actEl) {
+                  const top = actEl.offsetTop, bot = top + actEl.offsetHeight;
+                  this._ptpStickBottom = top >= listEl.scrollTop - 4 && bot <= listEl.scrollTop + listEl.clientHeight + 4;
+                } else {
+                  this._ptpStickBottom = false;
+                }
+              } else {
+                this._ptpStickBottom = (listEl.scrollHeight - listEl.clientHeight - listEl.scrollTop) <= 12;
+              }
             }, { passive: true });
           }
+          const setListTop = target => {
+            if (Math.abs(target - listEl.scrollTop) > 0.5) {
+              listEl._ptpProgTop = target;
+              listEl.scrollTop = target;
+            } else {
+              listEl._ptpProgTop = null;
+            }
+          };
           const justExpanded = this._ptpWasCollapsed;
-          if (!this._ptpLastSig || justExpanded) {
-            this._ptpStickBottom = true;
-            listEl.scrollTop = listEl.scrollHeight;
-          } else if (this._ptpStickBottom) {
-            listEl.scrollTop = listEl.scrollHeight;
+          if (isPlan && (this._ptpStickBottom || justExpanded)) {
+            const actEl = listEl.querySelector('.ptp-item[data-st="active"], .ptp-item[data-st="waiting"]');
+            if (actEl) {
+              const top = actEl.offsetTop, bot = top + actEl.offsetHeight;
+              if (top < listEl.scrollTop || bot > listEl.scrollTop + listEl.clientHeight) {
+                setListTop(Math.max(0, Math.min(listEl.scrollHeight - listEl.clientHeight, top - Math.round((listEl.clientHeight - actEl.offsetHeight) / 2))));
+              }
+            }
+          } else if (!isPlan && (!this._ptpLastSig || justExpanded || this._ptpStickBottom)) {
+            setListTop(Math.max(0, listEl.scrollHeight - listEl.clientHeight));
           } else if (htmlChanged && prevScroll != null) {
-            listEl.scrollTop = prevScroll;
+            setListTop(prevScroll);
           }
         }
       }
       this._ptpWasCollapsed = collapsed;
       this._ptpLastSig = itemSig;
+      if (wasAtBottom && scroller) scroller.scrollTop = scroller.scrollHeight;
     }
 
     barKeys(tier = 0) {
@@ -3410,8 +3732,8 @@
         spdBtn.title = offline ? '后台托盘尚未连接：双击「启动 Codex 美化插件.cmd」开启实时数据同步' : '每秒生成的 Token 数，点击查看速度和最近操作';
       }
       const setSlot = (k, txt) => { const el = bar.querySelector(`[data-slot="${k}"]`); if (el) el.textContent = txt; };
-      setSlot('tps', offline ? '等待同步' : (spd > 0 ? `${spd.toFixed(1)} tok/s` : '待命'));
-      setSlot('cache', `缓存 ${cachePct.toFixed(0)}%`);
+      setSlot('tps', offline ? '等待同步' : s.isNewChat ? '—' : (spd > 0 ? `${spd.toFixed(1)} tok/s` : '待命'));
+      setSlot('cache', s.isNewChat ? '缓存 —' : `缓存 ${cachePct.toFixed(0)}%`);
       setSlot('reset', '重置 ' + next.text);
       setSlot('ctx', `${ctxPct.toFixed(0)}%`);
       const quotaLow = this.quotaWarnPct > 0 && wkRem != null && wkRem <= this.quotaWarnPct;
@@ -3430,11 +3752,7 @@
       const ctxTier = getCtxTier(ctxPct);
       const isBoil = ctxTier === 'boil' || ctxTier === 'max';
       const isWarm = ctxTier === 'warm';
-      const ringColor = isBoil
-        ? (this.isLight ? '#be123c' : '#e87d8a')
-        : isWarm
-          ? (this.isLight ? '#a16207' : '#dfc196')
-          : (syncAc || (this.isLight ? '#3b5998' : '#93b4e8'));
+      const ringColor = ctxPct >= 75 ? (this.isLight ? '#535864' : '#c0c5d0') : (syncAc || (this.isLight ? '#3b5998' : '#93b4e8'));
       const ctxBtn = bar.querySelector('[data-mkey="context"]');
       if (ctxBtn) {
         ctxBtn.dataset.ctxTier = ctxTier;
@@ -3461,7 +3779,7 @@
         ctxArc.setAttribute('d', `M2.4 ${yS}Q5.2 ${yC} 8 ${yS}T13.6 ${yS}`);
         ctxArc.setAttribute('stroke', ringColor);
       }
-      if (ctxBoil) ctxBoil.setAttribute('opacity', isBoil ? '1' : (isWarm ? '0.45' : '0'));
+      if (ctxBoil) ctxBoil.setAttribute('opacity', '0');
       const q5Arc = bar.querySelector('[data-slot="q5-arc"]');
       const wkArc = bar.querySelector('[data-slot="wk-arc"]');
       if (q5Arc) {
@@ -3827,6 +4145,7 @@
       }
       this.openKind = kind;
       this.anchorBtn = btn;
+      this._popoverCompactCapture = kind === 'context' ? (this.getCompactIdentity?.() || null) : null;
       this.onPopoverOpen?.();
       [this.inlineHost, this.floatBar].forEach(b => b?.querySelectorAll('button[data-pio]').forEach(el => el.setAttribute('aria-expanded', String(el === btn))));
       this.renderPopoverContent();
@@ -3837,6 +4156,7 @@
 
     closePopover() {
       this.openKind = '';
+      this._popoverCompactCapture = null;
       this._clearFileDiff();
       this.pop.hidden = true;
       this.pop.classList.remove('is-diff-wide');
@@ -4003,11 +4323,12 @@
         const savedLbl = savedBySess ? '会话约省' : '今日约省';
         const savedAmt = savedBySess ? s.cacheSavedUsd : (t.cacheSavedUsd || 0);
         const subBadge = s.isSubagent ? ` · 子代理 ${s.agentNickname || ''}` : '';
+        const mc = this.getManualCompactState?.() || { status: 'idle', label: '立即压缩', busy: false };
         this.pop.innerHTML = `
           <div class="pv-head">
             <span class="pv-kicker">上下文占用 · ${esc(s.model || 'Codex')}${esc(subBadge)}${s.compactions > 0 ? ` · 压缩 ${s.compactions}次` : ''}</span>
             <div class="pv-head-acts">
-              <button type="button" class="pv-chip-btn" data-pv-compact${urgent ? ' data-ctx-cta="urgent"' : ''}>${ic('compress', 11)}<span>填入 /compact</span></button>
+              <button type="button" class="pv-chip-btn" data-pv-compact${urgent ? ' data-ctx-cta="urgent"' : ''}${mc.busy ? ' aria-busy="true"' : ''} data-compact-state="${esc(mc.status || 'idle')}">${ic('compress', 11)}<span>${esc(mc.label || '立即压缩')}</span></button>
               <button type="button" class="pv-icon-btn" data-pv-close aria-label="关闭">${ic('x', 13)}</button>
             </div>
           </div>
@@ -4021,7 +4342,7 @@
               <div class="pv-sub-telemetry">
                 <span>首字等待 ${toolDuration(s.firstTokenMs)}</span>
                 <span>·</span>
-                <span>缓存命中 ${(s.cacheHitRate || 0).toFixed(1)}%</span>
+                <span>缓存命中 ${s.isNewChat ? '—' : (s.cacheHitRate || 0).toFixed(1) + '%'}</span>
                 <span>·</span>
                 <span>${savedLbl} ${fmtCost(savedAmt, this.currency)}</span>
               </div>
@@ -4261,6 +4582,7 @@
     }
 
     destroy() {
+      this._clearGuardPress?.(false);
       clearTimeout(this._syncTimer);
       clearTimeout(this._guardNoticeTimer);
       clearTimeout(this._inlineFitTimer);
@@ -4322,9 +4644,160 @@
     return fallback;
   }
 
+  const normCardTid = v => String(v || '').trim().toLowerCase().replace(/^local:/, '');
+  function fmtCardTime(ts) {
+    const t = Number(ts);
+    if (!Number.isFinite(t) || t <= 0) return '未记录';
+    const d = new Date(t);
+    if (Number.isNaN(d.getTime())) return '未记录';
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+  function safeCardText(raw, maxLen = 72) {
+    if (typeof raw !== 'string') return '';
+    const s = raw.replace(/[\r\n\t\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!s || s.length > maxLen) return '';
+    if (/[\\/]|[a-zA-Z]:|https?:\/\/|\S+@\S+\.\S+/i.test(s)) return '';
+    if (/(?:secret|password|passwd|credential|token|private|api[_-]?key|bearer|cookie|authorization|sk-[a-z0-9]|gh[pousr]_|akia|aiza|eyj)/i.test(s)) return '';
+    if (/\b[a-f0-9]{20,}\b/i.test(s) || /[A-Za-z0-9+/_-]{32,}=*/.test(s)) return '';
+    return s;
+  }
+  function resolveStatusCardData(tel, threadId, fallbackStatus = '') {
+    const tid = normCardTid(threadId);
+    let item = null;
+    if (tid) {
+      for (const arr of [tel?.uiContext?.backgroundTasks?.items, tel?.backgroundTasks?.items, tel?.sessionsList]) {
+        if (!Array.isArray(arr)) continue;
+        for (const x of arr) {
+          if (x && normCardTid(x.threadId || x.id) === tid) {
+            if (!item || (!item.failureDetail && x.failureDetail)) item = x;
+          }
+        }
+      }
+      const cur = tel?.session;
+      if (cur && !cur.isNewChat && normCardTid(cur.threadId) === tid) {
+        if (!item || (!item.failureDetail && cur.failureDetail)) item = cur;
+      }
+    }
+    const rawSt = item
+      ? (item.isStopped || item.status === 'stopped' ? 'stopped' : (item.status === 'error' ? 'error' : (!item.status || item.status === 'idle' ? fallbackStatus : '')))
+      : fallbackStatus;
+    const st = (rawSt === 'stopped' || rawSt === 'error') ? rawSt : '';
+    if (!st) return null;
+    if (st === 'stopped') return { status: 'stopped', headline: '已中断', message: '本轮已中断，未记录具体原因' };
+    const fd = (item?.failureDetail && typeof item.failureDetail === 'object' && !Array.isArray(item.failureDetail)) ? item.failureDetail : null;
+    const time = fmtCardTime(fd?.eventAt || item?.failedAt || 0);
+    const turnId = safeCardText(fd?.turnId, 36);
+    const turn = (Number.isSafeInteger(fd?.turnSeq) && fd.turnSeq > 0) ? `第 ${fd.turnSeq} 轮` : (turnId ? turnId.slice(0, 16) : '未记录');
+    const step = safeCardText(fd?.step, 56) || '未记录';
+    const reason = safeCardText(fd?.reason, 72) || '未记录';
+    return { status: 'error', headline: '执行失败', time, turn, step, reason };
+  }
+  function readStatusCardAnchor(anchor, side) {
+    if (!anchor?.isConnected || anchor.closest('[hidden],[inert],[aria-hidden="true"]')) return null;
+    const cs = getComputedStyle(anchor);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) return null;
+    const r = anchor.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    if (side === 'right') {
+      return {
+        tid: normCardTid(anchor.getAttribute('data-prd-bg-tid')),
+        st: anchor.dataset?.st || ''
+      };
+    }
+    if (anchor.hasAttribute('data-pulse-sb-menu-open')
+      || anchor.querySelector('.ms-2 :is([aria-expanded="true"],[data-state="open"],[data-open],[data-popup-open]),[aria-haspopup][aria-expanded="true"],[aria-haspopup][data-state="open"]')) {
+      return null;
+    }
+    return {
+      tid: normCardTid(anchor.getAttribute('data-sidebar-archive-thread-id') || anchor.getAttribute('data-app-action-sidebar-thread-id')),
+      st: anchor.querySelector(':scope>.pulse-sb-badge')?.dataset?.st || ''
+    };
+  }
+  class StatusDetailCard {
+    constructor(shadowRoot) {
+      this.shadow = shadowRoot;
+      this.anchor = null;
+      this.threadId = '';
+      this.side = '';
+      this.mode = '';
+      const el = document.createElement('div');
+      el.id = 'pulse-status-card';
+      el.setAttribute('role', 'tooltip');
+      el.hidden = true;
+      shadowRoot.appendChild(el);
+      this.el = el;
+    }
+    isOpen() { return Boolean(this.el && !this.el.hidden); }
+    render(data) {
+      this.el.dataset.st = data.status;
+      this.el.dataset.tid = this.threadId;
+      this.el.dataset.side = this.side;
+      if (data.status === 'stopped') {
+        this.el.innerHTML = `<div class="psc-head"><i class="psc-ic"></i><b>${esc(data.headline)}</b></div><p class="psc-msg">${esc(data.message)}</p>`;
+      } else {
+        this.el.innerHTML = `<div class="psc-head"><i class="psc-ic">!</i><b>${esc(data.headline)}</b></div><dl class="psc-grid"><dt>时间</dt><dd>${esc(data.time)}</dd><dt>轮次</dt><dd>${esc(data.turn)}</dd><dt>步骤</dt><dd>${esc(data.step)}</dd><dt>原因</dt><dd>${esc(data.reason)}</dd></dl>`;
+      }
+    }
+    position() {
+      if (!this.isOpen() || !this.anchor?.isConnected) return;
+      const r = this.anchor.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) { this.hide(); return; }
+      const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+      const w = this.el.offsetWidth || 240, h = this.el.offsetHeight || 88;
+      let left = this.side === 'right' ? (r.left - w - 10) : (r.right + 10);
+      if (this.side === 'right' && left < 8) left = Math.min(vw - w - 8, r.right + 10);
+      if (this.side !== 'right' && left + w > vw - 8) left = Math.max(8, r.left - w - 10);
+      const top = Math.max(8, Math.min(vh - h - 8, Math.round(r.top - 4)));
+      this.el.style.left = `${Math.round(Math.max(8, Math.min(vw - w - 8, left)))}px`;
+      this.el.style.top = `${top}px`;
+    }
+    show({ anchor, threadId = '', status = '', telemetry = null, side = 'left', mode = 'hover' } = {}) {
+      const live = readStatusCardAnchor(anchor, side);
+      if (!this.el || !live) { this.hide(); return false; }
+      const tid = live.tid || normCardTid(threadId);
+      const data = resolveStatusCardData(telemetry, tid, status || live.st);
+      if (!data) { this.hide(); return false; }
+      this.anchor = anchor;
+      this.threadId = tid;
+      this.side = side;
+      this.mode = mode;
+      this.render(data);
+      this.el.hidden = false;
+      this.position();
+      return true;
+    }
+    syncTelemetry(tel) {
+      if (!this.isOpen()) return;
+      const live = readStatusCardAnchor(this.anchor, this.side);
+      if (!live) { this.hide(); return; }
+      if (this.threadId && live.tid !== this.threadId) { this.hide(); return; }
+      if (!live.tid || (live.st !== 'error' && live.st !== 'stopped')) { this.hide(); return; }
+      const data = resolveStatusCardData(tel, live.tid, live.st);
+      if (!data || data.status !== live.st) { this.hide(); return; }
+      this.render(data);
+      this.position();
+    }
+    hide(ifAnchor = null) {
+      if (ifAnchor && this.anchor !== ifAnchor) return;
+      if (this.el) this.el.hidden = true;
+      this.anchor = null;
+      this.threadId = '';
+      this.side = '';
+      this.mode = '';
+    }
+    destroy() {
+      this.hide();
+      this.el?.remove();
+      this.el = null;
+    }
+  }
+
   window.__CodexPulseOptics = {
     shortToolName, activeAction, toolDuration, gitStatus, gitSummary, readFailure,
     localDateStr,
+    resolveStatusCardData,
+    StatusDetailCard,
     InlineOpticsController,
     PulseCoreMeter,
     PhysicalWaterVial: PulseCoreMeter,

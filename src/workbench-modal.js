@@ -3,6 +3,34 @@
 (() => {
   'use strict';
 
+  // Keep media, playback and theme independent of the glass settings.
+  const GLASS_AREAS = ['title','side','input','dock','drawer','popup'];
+  const GLASS_LOOKS = [
+    { id:'balanced', label:'均衡舒适', hint:'跟随主题，兼顾背景与文字', canvas:82, scrim:20, blur:0 },
+    { id:'clear', label:'通透玻璃', hint:'减轻遮罩，保留更多壁纸细节', canvas:44, scrim:12, blur:0,
+      title:[4,8], side:[5,10], input:[83,20], dock:[62,22], drawer:[60,24], popup:[65,20] },
+    { id:'read', label:'专注阅读', hint:'柔化背景，提高文字对比度', canvas:94, scrim:68, blur:12,
+      title:[44,12], side:[54,16], input:[98,12], dock:[94,14], drawer:[94,14], popup:[94,14] }
+  ];
+  function glassPatch(preset, fit) {
+    const { canvas, scrim, blur } = preset;
+    const patch = { panelOpacity:74, convScrim:canvas, localLook:{ fit, wallBlur:blur, wallDim:0, convScrim:scrim } };
+    for (const key of GLASS_AREAS) {
+      const [op, blurPx] = preset[key] || [null,null];
+      patch[key+'Opacity'] = op;
+      patch[key+'Blur'] = blurPx;
+    }
+    return patch;
+  }
+  function activeGlassLook(prefs) {
+    const local = prefs.localWallLook;
+    return GLASS_LOOKS.find(preset => {
+      const {localLook,...fields} = glassPatch(preset, local.fit);
+      return Object.keys(fields).every(k => (prefs[k] ?? null) === fields[k]) &&
+        Object.keys(localLook).every(k => local[k] === localLook[k]);
+    })?.id;
+  }
+
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const clamp = (v, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, Number.isFinite(Number(v)) ? Number(v) : lo));
   const ic = (name, size = 14) => window.__CodexPulseIcons?.ic(name, size) || '';
@@ -160,10 +188,15 @@
   }
 
   class WorkbenchModalController {
-    constructor({ shadowRoot, getPrefs, updatePrefs, onUploadWallpaper, onRestoreWallBackup, onActivateWallpaperSlot, onDeleteWallpaperSlot, onToggleWallVideo, getWallpaperSlots, onClearWallpaper, onPreviewChime, onPreviewTactile, onNotify, onSaveExportFile, getSurfaceState, onCommand, onPetAction, onExportMarkdown, onInsertPrompt, onBuildHandover, onOpenHistorySearch, onInsertCompact, getHostSyncState, getHostHealth, onCopyDiagnostic, getTurnCount, onOpenChange, onDockPreview, getPomodoroState, onPomodoroAction }) {
+    constructor({ shadowRoot, getPrefs, updatePrefs, previewPrefs, commitPrefs, onUploadWallpaper, onRestoreWallBackup, onActivateWallpaperSlot, onDeleteWallpaperSlot, onToggleWallVideo, getWallpaperSlots, onClearWallpaper, onPreviewChime, onPreviewTactile, onNotify, onSaveExportFile, getSurfaceState, onCommand, onPetAction, onExportMarkdown, onInsertPrompt, onBuildHandover, onOpenHistorySearch, onInsertCompact, getHostSyncState, getHostHealth, onCopyDiagnostic, getTurnCount, onOpenChange, onDockPreview, getPomodoroState, onPomodoroAction }) {
       this.shadow = shadowRoot;
       this.getPrefs = getPrefs;
       this.updatePrefs = updatePrefs;
+      this.previewPrefs = previewPrefs || updatePrefs;
+      this.commitPrefs = commitPrefs || (() => {});
+      this._livePatch = {};
+      this._liveRaf = 0;
+      this._liveCommitTimer = 0;
       this.onRestoreWallBackup = onRestoreWallBackup;
       this.onUploadWallpaper = onUploadWallpaper;
       this.onActivateWallpaperSlot = onActivateWallpaperSlot || null;
@@ -226,6 +259,8 @@
       this.scenesExpanded = false;
       this.selectedCycleIdx = 5;
       this.pendingWallSlot = 1;
+      this.glassTarget = 'wallpaper';
+      this.wallLibOpen = null;
       this.sessionQuery = '';
       this.handoverNotice = '';
       this.wallNotice = '';
@@ -308,7 +343,7 @@
         #codex-pulse-sidebar-entry:hover .cp-nav-kbd,#codex-pulse-sidebar-entry[data-open="true"] .cp-nav-kbd{opacity:.92;border-color:color-mix(in srgb,currentColor 24%,transparent)}
 
         [data-pulse-home-greeting="1"]{
-          display:flex!important;flex-direction:column!important;align-items:center!important;
+          flex-direction:column!important;align-items:center!important;
           justify-content:center!important;padding-top:20px!important;padding-bottom:28px!important;
         }
         [data-pulse-home-greeting="1"][data-pulse-home-compact="1"]{
@@ -361,11 +396,8 @@
         }
         .cphs-btn:active{transform:scale(0.97)}
         html[data-pulse-light] .cphs-card{
-          background:
-            radial-gradient(ellipse 62% 72% at 50% -18%,color-mix(in srgb,var(--cp-accent,#52525b) 6%,transparent),transparent 72%),
-            linear-gradient(180deg,#ffffff,#faf9f7);
           border-color:rgba(24,24,27,0.095);
-          box-shadow:0 1px 0 rgba(255,255,255,0.95) inset,0 12px 32px rgba(24,24,27,0.07);
+          box-shadow:0 1px 0 rgba(255,255,255,0.88) inset,0 12px 32px rgba(24,24,27,0.07);
         }
         html[data-pulse-light] .cphs-card::before{
           background:linear-gradient(90deg,transparent,rgba(24,24,27,0.14),transparent);
@@ -848,11 +880,11 @@
               <span class="pm-ver-tag">__PULSE_DISPLAY_VERSION__</span>
             </div>
             <div class="pm-head-right">
-              <div class="pm-mini-seg" role="group" aria-label="币种">
+              <div class="pm-mini-seg" role="group" aria-label="币种" data-mcur-group>
                 <button type="button" data-mcur="usd">$</button>
                 <button type="button" data-mcur="cny">¥</button>
               </div>
-              <div class="pm-mini-seg" role="group" aria-label="范围">
+              <div class="pm-mini-seg" role="group" aria-label="范围" data-mscope-group>
                 <button type="button" data-mscope="current">当前</button>
                 <button type="button" data-mscope="all">全部</button>
               </div>
@@ -917,6 +949,14 @@
         });
       };
       window.addEventListener('blur', stop);
+      this._onOutsidePointerDown = e => {
+        if (!this.isOpen || !this.openDropdown) return;
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+        if (path.includes(this.modal) || this.modal.contains(e.target)) return;
+        this.openDropdown = null;
+        this.render();
+      };
+      window.addEventListener('pointerdown', this._onOutsidePointerDown, true);
 
       // Move only the presentation order. Blob keys, bindings and looks stay stable.
       this.modal.addEventListener('pointerdown', e => {
@@ -978,7 +1018,7 @@
 
       const storeWallpaper = async (f, slot) => {
         const res = await this.onUploadWallpaper?.(f, slot);
-        if (res?.ok) this.wallTab = 'slots';
+        if (res?.ok) { this.wallTab = 'slots'; this.wallLibOpen = true; }
         this.wallNotice = res?.ok ? `已存入暗房「${f.name.slice(0, 16)}」${f.size > 12 * 1024 * 1024 ? ' · 超过 12 MiB，仅当前工作台保存' : ''}`
           : res?.reason === 'too-large' ? '壁纸超过 40 MiB，请缩小文件后重试'
           : res?.reason === 'decode' ? (f.type.startsWith('video/') ? '视频无法解码，请尝试 H.264 格式的 MP4 或 WebM' : '图片无法解码，请换用 PNG 或 JPEG')
@@ -1060,6 +1100,41 @@
 
       this.modal.addEventListener('keydown', e => {
         if (e.isComposing || e.keyCode === 229) return;
+        const reset = e.target.closest?.('[data-dd-id="glassReset"]');
+        if (reset && ['ArrowDown','ArrowUp','Home','End'].includes(e.key)) {
+          e.stopPropagation();
+          e.preventDefault();
+          if (this.openDropdown !== 'glassReset') {
+            reset.querySelector('button').click();
+            if (e.key !== 'ArrowUp' && e.key !== 'End') return;
+          }
+          const items = [...this.body.querySelectorAll('[data-dd-pick="glassReset"]')];
+          const i = items.indexOf(e.target);
+          const last = e.key === 'End' || (i < 0 && e.key === 'ArrowUp');
+          const j = e.key === 'Home' ? 0 : last ? items.length - 1 : (i + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+          items[j]?.focus({preventScroll:true});
+          return;
+        }
+        const slotBtn = e.target.closest?.('.pm-slot-cell.has-media .pm-slot-main[data-wall-slot-pick]');
+        if (slotBtn && e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+          e.preventDefault();
+          e.stopPropagation();
+          const id = Number(slotBtn.dataset.wallSlotPick);
+          const prefs = this.getPrefs();
+          const order = prefs.wallOrder.slice();
+          const usedIds = new Set((this.getWallpaperSlots?.() || []).map(s => s.slot));
+          const occupied = order.filter(x => usedIds.has(x));
+          const oi = occupied.indexOf(id);
+          const ni = oi + (e.key === 'ArrowLeft' ? -1 : 1);
+          if (oi >= 0 && ni >= 0 && ni < occupied.length) {
+            const targetId = occupied[ni];
+            order.splice(order.indexOf(targetId), 0, ...order.splice(order.indexOf(id), 1));
+            this.updatePrefs({ wallOrder: order });
+            this.render();
+            this.body.querySelector(`[data-wall-slot-pick="${id}"]`)?.focus?.({ preventScroll: true });
+          }
+          return;
+        }
         const day = e.target.closest?.('[data-heat-day]');
         if (day && !e.altKey && !e.ctrlKey && !e.metaKey) {
           const dir = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -7, ArrowRight: 7, Home: -366, End: 366 }[e.key];
@@ -1082,20 +1157,10 @@
           next?.click();
           return;
         }
-        if (e.key === 'Escape' && (this.resetPromptsPending || this.resetAllPending)) {
+        if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
-          const selector = this.resetAllPending ? '[data-reset-cfg]' : '[data-reset-prompts]';
-          this.resetAllPending = this.resetPromptsPending = false;
-          this.render();
-          this.body.querySelector(selector)?.focus();
-          return;
-        }
-        if (e.key === 'Escape' && this.openDropdown) {
-          e.preventDefault();
-          e.stopPropagation();
-          this.openDropdown = null;
-          this.render();
+          this.handleEscape();
           return;
         }
         if (e.key === 'Tab' && this.isOpen) {
@@ -1115,14 +1180,20 @@
       });
       this.modal.addEventListener('click', e => {
         if (this.openDropdown && !e.target.closest('.pm-dd')) {
+          const ddId = this.openDropdown;
           this.openDropdown = null;
           this.render();
-          if (!e.target.closest('button')) return;
+          const tg = this.body.querySelector(`[data-dd-toggle="${CSS.escape(ddId)}"]`);
+          try { tg?.focus?.({ preventScroll: true }); } catch {}
+          e.preventDefault();
+          e.stopPropagation();
+          return;
         }
         const btn = e.target.closest('button');
         if (!btn) return;
         if (btn.dataset.ddToggle) {
           const id = btn.dataset.ddToggle;
+          if (id === 'glassReset') this.flushLiveCommit();
           this.openDropdown = this.openDropdown === id ? null : id;
           this.render();
           const menu = this.body.querySelector('.pm-dd-menu');
@@ -1130,6 +1201,7 @@
             // The entrance animation scales the menu. Use its final height for placement.
             const r = menu.parentElement.getBoundingClientRect();
             const view = this.body.getBoundingClientRect();
+            if (id === 'glassReset') menu.querySelector('button')?.focus({preventScroll:true});
             const h = menu.offsetHeight + 6;
             if (r.bottom + h > view.bottom && r.top - h >= view.top) {
               menu.style.top = 'auto';
@@ -1142,7 +1214,21 @@
           const kind = btn.dataset.ddPick;
           const val = btn.dataset.ddVal ?? '';
           this.openDropdown = null;
-          if (kind === 'title') this.updatePrefs({ petTitle: val });
+          if (kind === 'glassReset') {
+            this.flushLiveCommit();
+            const target = this.glassTarget || 'wallpaper';
+            const defaults = glassPatch(GLASS_LOOKS[0], 'cover');
+            if (val === 'all') {
+              this.updatePrefs({ ...defaults, radiusTier:'soft' });
+            } else if (target === 'wallpaper') {
+              this.updatePrefs(this.getSurfaceState().localLook
+                ? { localLook:defaults.localLook } : { convScrim:defaults.convScrim });
+            } else {
+              const patch = { [target + 'Opacity']:null, [target + 'Blur']:null };
+              if (target === 'popup') patch.panelOpacity = defaults.panelOpacity;
+              this.updatePrefs(patch);
+            }
+          } else if (kind === 'title') this.updatePrefs({ petTitle: val });
           else if (kind === 'codeFont') this.updatePrefs({ codeFont: val });
           this.render();
           return;
@@ -1164,7 +1250,7 @@
             { duration: 165, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
           );
         };
-        if (btn.hasAttribute('data-mclose')) { this.close(); return; }
+        if (btn.hasAttribute('data-mclose')) { e.stopPropagation(); this.close(); return; }
         if (btn.dataset.mnav) { this.openDropdown = null; this.activeNav = TAB_ALIAS[btn.dataset.mnav] || 'pulse'; this.render(true); return; }
         if (btn.dataset.msub) {
           const nextSub = btn.dataset.msub;
@@ -1270,6 +1356,7 @@
           return;
         }
         if (btn.dataset.wallFit) {
+          this.absorbLivePatch();
           const look = this.getSurfaceState().localLook;
           if (look) this.updatePrefs({ localLook: { ...look, fit: btn.dataset.wallFit } });
           this.render();
@@ -1331,6 +1418,30 @@
           this.render();
           return;
         }
+        if (btn.hasAttribute('data-toggle-wall-lib')) {
+          const slotsNow = this.getWallpaperSlots?.() || [];
+          const curOpen = this.wallLibOpen !== null ? this.wallLibOpen : (slotsNow.length === 0);
+          this.wallLibOpen = !curOpen;
+          this.render();
+          return;
+        }
+        if (btn.dataset.wallStep != null) {
+          const delta = Number(btn.dataset.wallStep) < 0 ? -1 : 1;
+          const p = this.getPrefs();
+          const slotsNow = this.getWallpaperSlots?.() || [];
+          const ids = new Set(slotsNow.map(s => s.slot));
+          const checked = p.wallChecks.filter(id => ids.has(id));
+          const pool = checked.length >= 2 ? checked : p.wallOrder.filter(id => ids.has(id));
+          if (pool.length < 2) return;
+          const cur = Number(this.getSurfaceState?.()?.wallSlot || p.wallSlot || pool[0]);
+          const idx = pool.indexOf(cur);
+          const nextSlot = pool[(idx < 0 ? 0 : idx + delta + pool.length) % pool.length];
+          void Promise.resolve(this.onActivateWallpaperSlot?.(nextSlot)).then(() => {
+            this.wallNotice = '';
+            this.render();
+          });
+          return;
+        }
         if (btn.hasAttribute('data-wall-start')) {
           const p = this.getPrefs();
           if (p.wallRun) {
@@ -1347,9 +1458,19 @@
           }
           return;
         }
-        if (btn.hasAttribute('data-glass-reset')) {
-          this.updatePrefs({inputOpacity:null,inputBlur:null,dockOpacity:null,dockBlur:null});
+        if (btn.dataset.glassTarget) {
+          this.flushLiveCommit();
+          this.glassTarget = ['wallpaper', 'title', 'side', 'input', 'dock', 'drawer', 'popup'].includes(btn.dataset.glassTarget) ? btn.dataset.glassTarget : 'wallpaper';
           this.render();
+          return;
+        }
+        if (btn.dataset.lookPreset) {
+          this.flushLiveCommit();
+          const preset = GLASS_LOOKS.find(x => x.id === btn.dataset.lookPreset);
+          if (preset) {
+            this.updatePrefs(glassPatch(preset, this.getPrefs().localWallLook.fit));
+            this.render();
+          }
           return;
         }
         if (btn.dataset.wallSlotPick != null) {
@@ -1547,7 +1668,7 @@
             if (parentRow?.threadId) this.expandedSessionTree.add(parentRow.threadId);
           }
           this.onCommand?.({ type: 'lockSession', threadId: tid });
-          if (this.telemetry) this.telemetry.lockedThreadId = tid;
+          if (this.telemetry) this.telemetry = { ...this.telemetry, lockedThreadId:tid, fixedStats:null };
           this.onNotify?.({ icon: tid ? 'lock' : 'unlock', tone: 'info', text: tid ? '已固定此会话的统计数据' : '已解除锁定，恢复跟随当前会话' });
           this.render();
           return;
@@ -1843,6 +1964,10 @@
 
       this.modal.addEventListener('change', e => {
         const el = e.target;
+        if (el.dataset.prefRange) {
+          this.flushLiveCommit();
+          return;
+        }
         if (el.dataset.wallCheck) {
           const s = new Set(this.getPrefs().wallChecks);
           if (el.checked) s.add(+el.dataset.wallCheck); else s.delete(+el.dataset.wallCheck);
@@ -1864,6 +1989,8 @@
         }
       });
 
+      const LIVE_KEYS = new Set(['wallBlur','wallDim','convScrim','panelOpacity','titleOpacity','titleBlur','sideOpacity','sideBlur','inputOpacity','inputBlur','dockOpacity','dockBlur','drawerOpacity','drawerBlur','popupOpacity','popupBlur']);
+      this.modal.addEventListener('pointerup', e => { if (e.target?.dataset?.prefRange) this.flushLiveCommit(); });
       this.modal.addEventListener('input', e => {
         const el = e.target;
         if (el.dataset.prefRange) {
@@ -1874,8 +2001,32 @@
           el.style.setProperty('--pct', `${pct.toFixed(1)}%`);
           const key = el.dataset.prefRange;
           const look = el.closest('[data-local-look]') && this.getSurfaceState().localLook;
-          if (look && key !== 'panelOpacity') this.updatePrefs({ localLook: { ...look, [key]: v } });
-          else this.updatePrefs({ [key]: v });
+          if (LIVE_KEYS.has(key)) {
+            if (look && key !== 'panelOpacity') this._livePatch.localLook = { ...(this._livePatch.localLook || look), [key]: v };
+            else this._livePatch[key] = v;
+            if (!this._liveRaf) {
+              this._liveRaf = requestAnimationFrame(() => {
+                this._liveRaf = 0;
+                const p = this._livePatch;
+                this._livePatch = {};
+                if (Object.keys(p).length) {
+                  this.previewPrefs(p);
+                  const buttons = this.body.querySelectorAll('[data-look-preset]');
+                  if (buttons.length) {
+                    const selected = activeGlassLook(this.getPrefs());
+                    for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.lookPreset === selected));
+                  }
+                }
+              });
+            }
+            clearTimeout(this._liveCommitTimer);
+            this._liveCommitTimer = setTimeout(() => {
+              this._liveCommitTimer = 0;
+              this.flushLiveCommit(true);
+            }, 160);
+          } else {
+            this.updatePrefs((look && key !== 'panelOpacity') ? { localLook: { ...look, [key]: v } } : { [key]: v });
+          }
           const out = el.closest('.pm-srow, .pm-range-row')?.querySelector('output');
           if (out) out.textContent = (v === 0 && el.dataset.zeroLabel) ? el.dataset.zeroLabel : (v + (el.dataset.unit || ''));
           if (el.dataset.prefRange === 'fpsCap') {
@@ -2046,7 +2197,46 @@
       try { tgt?.focus?.({ preventScroll: true }); } catch {}
     }
 
+    handleEscape() {
+      if (this.resetPromptsPending || this.resetAllPending) {
+        const selector = this.resetAllPending ? '[data-reset-cfg]' : '[data-reset-prompts]';
+        this.resetAllPending = this.resetPromptsPending = false;
+        this.render();
+        this.body.querySelector(selector)?.focus?.({ preventScroll: true });
+        return true;
+      }
+      if (this.openDropdown) {
+        const ddId = this.openDropdown;
+        this.openDropdown = null;
+        this.render();
+        this.body.querySelector(`[data-dd-toggle="${CSS.escape(ddId)}"]`)?.focus?.({ preventScroll: true });
+        return true;
+      }
+      if (this.isOpen) {
+        this.close();
+        return true;
+      }
+      return false;
+    }
+
+    absorbLivePatch() {
+      if (this._liveRaf) { cancelAnimationFrame(this._liveRaf); this._liveRaf = 0; }
+      if (this._liveCommitTimer) { clearTimeout(this._liveCommitTimer); this._liveCommitTimer = 0; }
+      if (Object.keys(this._livePatch).length) {
+        const p = this._livePatch;
+        this._livePatch = {};
+        this.previewPrefs(p);
+      }
+    }
+
+    flushLiveCommit(fromTimer = false) {
+      const hadPending = Boolean(this._liveRaf || this._liveCommitTimer || Object.keys(this._livePatch).length || fromTimer);
+      this.absorbLivePatch();
+      if (hadPending) this.commitPrefs();
+    }
+
     close() {
+      this.flushLiveCommit();
       this.endSort?.();
       this.stopDockPreview();
       this.resetAllPending = this.resetPromptsPending = false;
@@ -2060,7 +2250,7 @@
       this.backdrop.hidden = true;
       this.syncSidebarStatus();
       this.onOpenChange?.(false);
-      if (prev && prev.isConnected) {
+      if (prev && prev.isConnected && !prev.disabled && prev.getClientRects().length > 0) {
         try { prev.focus({ preventScroll: true }); } catch {}
       }
     }
@@ -2087,14 +2277,15 @@
     }
 
     openSubagent(threadId = '') {
+      const safeTid = (typeof threadId === 'string' && /^[a-zA-Z0-9_.:-]{1,96}$/.test(threadId.trim())) ? threadId.trim() : '';
       this.subagentsCardOpen = true;
       this.subagentFilter = 'all';
-      if (threadId) this.expandedSubagentId = String(threadId);
+      if (safeTid) this.expandedSubagentId = safeTid;
       this.subNav.pulse = 'live';
       this.open('pulse');
       requestAnimationFrame(() => {
-        const target = threadId
-          ? this.body?.querySelector(`[data-sub-node="${CSS.escape(String(threadId))}"]`)
+        const target = safeTid
+          ? this.body?.querySelector(`[data-sub-node="${CSS.escape(safeTid)}"]`)
           : null;
         (target || this.body?.querySelector('[data-subagent-card]'))?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
@@ -2121,6 +2312,18 @@
       this.modal.querySelectorAll('[data-mnav]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.mnav === this.activeNav)));
       this.modal.querySelectorAll('[data-mcur]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mcur === prefs.currency)));
       this.modal.querySelectorAll('[data-mscope]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mscope === prefs.scope)));
+      const pulseSub = ['live', 'trends', 'community'].includes(this.subNav.pulse) ? this.subNav.pulse : 'live';
+      const tasksSub = this.subNav.tasks === 'ledger' ? 'ledger' : 'actions';
+      const compRaw = this.subNav.companions === 'pomo' ? 'wardrobe' : this.subNav.companions;
+      const compSub = ['forms', 'wardrobe', 'honors'].includes(compRaw) ? compRaw : 'forms';
+      const showCur = (this.activeNav === 'pulse' && (pulseSub === 'live' || pulseSub === 'trends'))
+        || (this.activeNav === 'tasks' && tasksSub === 'ledger')
+        || (this.activeNav === 'companions' && compSub === 'honors');
+      const showScope = this.activeNav === 'pulse' && pulseSub === 'live';
+      const curGrp = this.modal.querySelector('[data-mcur-group]');
+      const scopeGrp = this.modal.querySelector('[data-mscope-group]');
+      if (curGrp) curGrp.hidden = !showCur;
+      if (scopeGrp) scopeGrp.hidden = !showScope;
 
       if (animateSwitch && this.body) {
         this.body.scrollTop = 0;
@@ -2236,7 +2439,7 @@
       const t = tel.today || {};
       const s = tel.session || {};
       const q = tel.quota || {};
-      const sa = tel.subagents || null;
+      const sa = tel.uiContext?.subagents || tel.subagents || null;
       const hourly = tel.trend?.hourly24 || Array.from({ length: 24 }, (_, hour) => ({ hour, tokens: 0, requests: 0, costUsd: 0, level: 0 }));
       const peakHour = Number.isInteger(tel.trend?.peakHour) && tel.trend.peakHour >= 0 ? tel.trend.peakHour : -1;
       const selH = this.selectedHour >= 0 && this.selectedHour < 24 ? this.selectedHour : (peakHour >= 0 ? peakHour : new Date().getHours());
@@ -2254,7 +2457,7 @@
         ? `主 ${Number(s.mainCacheRate ?? sessCachePct).toFixed(0)}% / 子 ${Number(s.subagentCacheRate ?? 0).toFixed(0)}%`
         : (s.latestCacheRate != null && Math.round(s.latestCacheRate) !== Math.round(sessCachePct) ? `最新 ${Number(s.latestCacheRate).toFixed(0)}%` : '');
       const kpiTokSub = isCurScope
-        ? `${s.requests || 0} 次请求 · 缓存 ${sessCachePct.toFixed(0)}%${cacheDetail ? ` (${cacheDetail})` : ''}`
+        ? `${s.requests || 0} 次请求 · 缓存 ${s.isNewChat ? '—' : sessCachePct.toFixed(0) + '%'}${cacheDetail ? ` (${cacheDetail})` : ''}`
         : `${t.requests || 0} 次请求 · ${tel.sessionCount || 0} 主会话${tel.subagentTotalCount ? ` / ${tel.subagentTotalCount} 子代理` : ''}`;
       const kpiCostVal = isCurScope ? (s.costUsd || 0) : (t.costUsd || 0);
       const kpiCostLbl = isCurScope ? (s.isSubagent ? '子代理估算费用' : '本会话估算费用') : '今日估算费用';
@@ -2311,7 +2514,7 @@
       const lockedSubBannerHtml = (s.isSubagent && tel.lockedThreadId && tel.lockedThreadId === s.threadId) ? `
         <div class="pm-lock-banner" data-sub-lock-banner="true">
           <span>${ic('lock', 12)}<b>正在查看子代理统计 </b>${esc(s.agentNickname || s.title)}${s.parentTitle ? `（属 ${esc(s.parentTitle)}）` : ''}</span>
-          <button type="button" class="pm-mini-act" title="固定后，切换对话时统计面板仍显示所选会话。解锁后恢复跟随当前对话。" data-lock-session="">${ic('unlock', 11)}<span>回到主会话</span></button>
+          <button type="button" class="pm-mini-act" title="固定后仅在星台概览的已固定区域显示该会话统计。" data-lock-session="">${ic('unlock', 11)}<span>回到主会话</span></button>
         </div>` : '';
 
       const rc = q.resetCredits;
@@ -2347,7 +2550,7 @@
         const errCnt = sa.errorCount || 0;
         const doneCnt = sa.doneCount || 0;
         const itemsAll = Array.isArray(sa.items) ? sa.items : [];
-        const errFilterItems = itemsAll.filter(x => x.status === 'error' || x.errorCalls > 0);
+        const errFilterItems = itemsAll.filter(x => x.status === 'error' || (x.status !== 'stopped' && x.errorCalls > 0));
         const filterKey = ['all', 'running', 'error', 'cost'].includes(this.subagentFilter) ? this.subagentFilter : 'all';
         let list = itemsAll.slice();
         if (filterKey === 'running') list = list.filter(x => x.status === 'running' || x.status === 'waiting');
@@ -2362,7 +2565,8 @@
         const stLabel = it => it.status === 'running'
           ? (activeAction(it) || '运行中')
           : it.status === 'waiting' ? '待确认'
-          : it.status === 'error' ? '异常'
+          : it.status === 'error' ? '失败'
+          : it.status === 'stopped' ? '已停止'
           : it.status === 'completed' ? '刚完成'
           : '已结束';
         const fmtDur = ms => !Number.isFinite(ms) || ms <= 0 ? '—' : (ms >= 60000 ? `${Math.floor(ms / 60000)}m${Math.round((ms % 60000) / 1000)}s` : `${(ms / 1000).toFixed(1)}s`);
@@ -2411,8 +2615,8 @@
                       <div class="pm-sub-top">
                         <span class="pm-sub-id">
                           <i class="prd-sub-dot" data-st="${esc(it.status || 'idle')}"></i>
-                          <b>${esc(it.nickname)}</b>
-                          ${it.shortPath && it.shortPath !== it.nickname ? `<code class="pm-sub-path">${esc(it.shortPath)}</code>` : ''}
+                          <b>${esc(it.taskGoal || it.nickname)}</b>
+                          ${it.taskGoal ? `<code class="pm-sub-path">${esc(it.nickname)}</code>` : (it.shortPath && it.shortPath !== it.nickname ? `<code class="pm-sub-path">${esc(it.shortPath)}</code>` : '')}
                         </span>
                         <span class="pm-sub-tag" data-st="${esc(it.status || 'idle')}">${esc(stLabel(it))}</span>
                       </div>
@@ -2426,6 +2630,7 @@
                     </button>
                     ${isExp ? `
                       <div class="pm-sub-detail">
+                        ${(it.status === 'error' && it.failureDetail && (it.failureDetail.step || it.failureDetail.reason)) ? `<div class="pm-sub-note">${esc([it.failureDetail.step, it.failureDetail.reason].filter(Boolean).join(' · '))}</div>` : ''}
                         <div class="pm-sub-dkv">
                           <div><span>总用量 / 扣除缓存后</span><b>${fmtTok(it.tokens || 0, prefs.unit)} / ${fmtTok(it.billableTokens || 0, prefs.unit)}</b></div>
                           <div><span>缓存 / 已省</span><b>${Math.round(it.cacheHitRate || 0)}% · ${fmtCost(it.cacheSavedUsd || 0, prefs.currency)}</b></div>
@@ -2437,7 +2642,7 @@
                           </div>` : ''}
                         <div class="pm-sub-dacts">
                           <code>${esc(it.agentPath || it.threadId?.slice(0, 12) || '')}</code>
-                          ${it.threadId ? `<button type="button" class="pm-mini-act" title="固定后，切换对话时统计面板仍显示所选会话。解锁后恢复跟随当前对话。" data-lock-session="${isLocked ? '' : esc(it.threadId)}">${ic(isLocked ? 'unlock' : 'lock', 11)}<span>${isLocked ? '取消锁定' : '固定此子代理的统计数据'}</span></button>` : ''}
+                          ${it.threadId ? `<button type="button" class="pm-mini-act" title="固定后仅在星台概览的已固定区域显示该会话统计。" data-lock-session="${isLocked ? '' : esc(it.threadId)}">${ic(isLocked ? 'unlock' : 'lock', 11)}<span>${isLocked ? '取消锁定' : '固定此子代理的统计数据'}</span></button>` : ''}
                         </div>
                       </div>` : ''}
                   </div>`;
@@ -2462,7 +2667,11 @@
       </section>` : '';
       const liveHtml = `
         ${upgradeBannerHtml}
-        ${lockedSubBannerHtml}
+        ${tel.lockedThreadId ? `<section class="pm-card" data-fixed-stats>
+          <div class="pm-card-head"><h3>${ic('lock',12)}已固定 · ${esc(tel.fixedStats?.title || '统计会话')}</h3>
+          <button type="button" class="pm-mini-act" data-lock-session="">取消锁定</button></div>
+          ${tel.fixedStats ? `<div class="pm-sub-note">用量 ${fmtTok(tel.fixedStats.totalTokens || 0, prefs.unit)} · 费用 ${fmtCost(tel.fixedStats.costUsd || 0, prefs.currency)} · 上下文 ${Math.round(tel.fixedStats.contextPercent || 0)}% · 缓存 ${Math.round(tel.fixedStats.sessionCacheRate || 0)}% · ${tel.fixedStats.speed > 0 ? tel.fixedStats.speed.toFixed(1) + ' tok/s' : '—'}</div>` : '等待统计同步'}
+        </section>` : lockedSubBannerHtml}
         <div class="pm-basis-bar">
           <span class="pm-basis-lbl">${isCurScope ? '当前会话' : '今日全部会话'} · ${useBillable ? '不含缓存用量' : '含缓存用量'}</span>
           <div class="pm-mini-seg pm-basis-seg" role="group" aria-label="Token 统计口径">
@@ -3060,7 +3269,7 @@
               </div>
               <div class="pm-sess-acts">
                 ${(subCount > 0 && s.threadId) ? `<button type="button" class="pm-sess-tree-btn" data-toggle-sess-tree="${esc(s.threadId)}" aria-expanded="${isTreeOpen}" title="展开/收起所属子代理">${ic('network', 11)}<span>+${subCount}</span></button>` : ''}
-                ${s.threadId ? `<button type="button" class="pm-ghost-btn" title="固定后，切换对话时统计面板仍显示所选会话。解锁后恢复跟随当前对话。" data-lock-session="${isLocked ? '' : esc(s.threadId)}">${isLocked ? `${ic('unlock', 11)}<span>解锁</span>` : `${ic('lock', 11)}<span>锁定</span>`}</button>` : ''}
+                ${s.threadId ? `<button type="button" class="pm-ghost-btn" title="固定后仅在星台概览的已固定区域显示该会话统计。" data-lock-session="${isLocked ? '' : esc(s.threadId)}">${isLocked ? `${ic('unlock', 11)}<span>解锁</span>` : `${ic('lock', 11)}<span>锁定</span>`}</button>` : ''}
               </div>
             </div>
             ${(subCount > 0 && isTreeOpen) ? `
@@ -3618,12 +3827,91 @@
         </section>
       `;
 
+      const glassTarget = ['wallpaper', 'title', 'side', 'input', 'dock', 'drawer', 'popup'].includes(this.glassTarget) ? this.glassTarget : 'wallpaper';
+      const glassPanelHtml = (() => {
+        const menuOpen = this.openDropdown === 'glassReset';
+        const selected = activeGlassLook(prefs);
+        const tabs = [
+          ['wallpaper', '壁纸'],
+          ['title', '标题栏'],
+          ['side', '左栏'],
+          ['input', '输入框'],
+          ['dock', '右浮窗'],
+          ['drawer', '星台抽屉'],
+          ['popup', '弹层与卡片']
+        ];
+        let body = '';
+        if (glassTarget === 'wallpaper') {
+          if (look) {
+            body = `
+              <div class="pm-srow"><span>显示方式</span>
+                <div class="pm-mini-seg" role="group" aria-label="壁纸显示方式">
+                  ${[['cover','铺满'],['contain','完整显示'],['scale-down','原始大小']].map(([id, name]) =>
+                    `<button type="button" data-wall-fit="${id}" aria-pressed="${look.fit === id}">${name}</button>`).join('')}
+                </div>
+              </div>
+              <span class="pm-sub-note">${look.fit === 'cover' ? '铺满窗口，画面边缘可能被裁切。' : look.fit === 'contain' ? '等比缩放，保留完整画面，边缘可能留空。' : '小图和视频不放大，超出窗口时等比缩小。'}</span>
+              <div class="pm-sliders" data-local-look>
+                ${this.renderSlider({ key: 'wallBlur', label: '壁纸模糊', min: 0, max: 32, value: look.wallBlur, unit: 'px' })}
+                ${this.renderSlider({ key: 'wallDim', label: '壁纸压暗', min: 0, max: 80, value: look.wallDim, unit: '%' })}
+                ${this.renderSlider({ key: 'convScrim', label: '整窗遮罩', min: 0, max: 100, value: look.convScrim, unit: '%' })}
+              </div>`;
+          } else {
+            body = `
+              <div class="pm-sliders">
+                ${this.renderSlider({ key: 'convScrim', label: '聊天画布遮罩', min: 20, max: 96, value: prefs.convScrim, unit: '%', dim: prefs.wallpaper === 'off' })}
+              </div>
+              <span class="pm-sub-note">动态光影与静态微光仅需调节画布遮罩；上传本地图片或视频后可调模糊、压暗与显示方式。</span>`;
+          }
+        } else {
+          const meta = {
+            title: ['标题栏', 8, 0, '菜单栏与会话标题栏'],
+            side: ['左栏', 8, 0, '在整窗底色之上单独调节左栏'],
+            input: ['输入框', 95, 16, '同步作用于上方「此计算机 | 项目」工具栏'],
+            dock: ['右浮窗', 76, 18, '悬停保持可读，不透空'],
+            drawer: ['星台抽屉', prefs.drawerOpacity ?? 72, 22, '独立控制右侧设置抽屉，0%～100% 真实生效'],
+            popup: ['弹层与卡片', prefs.popupOpacity ?? prefs.panelOpacity ?? 74, 16, '首页概览卡、顶部提示条与各类浮层菜单']
+          }[glassTarget];
+          const isAuto = prefs[glassTarget + 'Opacity'] == null && prefs[glassTarget + 'Blur'] == null;
+          body = `
+            <div class="pm-sliders">
+              ${this.renderSlider({ key: glassTarget + 'Opacity', label: meta[0] + '不透明度', min: 0, max: 100, value: prefs[glassTarget + 'Opacity'] ?? meta[1], unit: '%' })}
+              ${this.renderSlider({ key: glassTarget + 'Blur', label: meta[0] + '背景模糊', min: 0, max: 32, value: prefs[glassTarget + 'Blur'] ?? meta[2], unit: 'px' })}
+            </div>
+            <span class="pm-sub-note">${isAuto ? '当前跟随主题 · ' : ''}${meta[3]}</span>`;
+        }
+        return `
+        <section class="pm-card${menuOpen ? ' is-dd-open' : ''}" data-glass-panel="true">
+          <div class="pm-card-head">
+            <h3>显示与透明调节</h3>
+            <div class="pm-head-acts">
+              ${glassTarget === 'wallpaper' && look ? '<span class="pm-pill-tag">本地图片与视频共用</span>' : ''}
+              ${glassTarget === 'wallpaper' && prefs.wallpaper === 'off' ? '<span class="pm-pill-tag">当前纯净哑光</span>' : ''}
+              <div class="pm-dd" data-dd-id="glassReset">
+                <button type="button" class="pm-mini-act" data-dd-toggle="glassReset" aria-expanded="${menuOpen}" aria-haspopup="menu">恢复默认 ${ic('chevronDown', 12)}</button>
+                ${menuOpen ? `<div class="pm-dd-menu" role="menu" aria-label="恢复默认" data-dd-menu="glassReset">
+                  <button type="button" class="pm-dd-opt" role="menuitem" data-dd-pick="glassReset" data-dd-val="current" data-glass-reset>恢复当前分区</button>
+                  <button type="button" class="pm-dd-opt" role="menuitem" data-dd-pick="glassReset" data-dd-val="all" title="恢复七个分区和柔和圆角，保留主题、壁纸与轮播">恢复全部外观设置</button>
+                </div>` : ''}
+              </div>
+            </div>
+          </div>
+          <div class="pm-look-presets" role="group" aria-label="外观预设">
+            ${GLASS_LOOKS.map(x => `<button type="button" data-look-preset="${x.id}" aria-pressed="${selected === x.id}" title="${x.hint}">${x.label}</button>`).join('')}
+          </div>
+          <div class="pm-glass-tabs" role="group" aria-label="调节对象">
+            ${tabs.map(([id, lbl]) => `<button type="button" data-glass-target="${id}" aria-pressed="${glassTarget === id}">${lbl}</button>`).join('')}
+          </div>
+          ${body}
+        </section>`;
+      })();
+
       const wallpaperHtml = `
         <section class="pm-card" data-darkroom-wall="true" data-wall-drop="1">
           <div class="pm-card-head">
             <h3>${ic('image', 13)}壁纸设置</h3>
             <div class="pm-head-acts">
-              ${surfState.localVideo && prefs.wallpaper === 'custom' ? `<button type="button" class="pm-mini-act" data-wall-video-toggle>${ic(surfState.wallVideoPaused ? 'sparkles' : 'clock', 11)}<span>${surfState.wallVideoPaused ? (surfState.videoReduced ? '本次播放' : '继续') : '暂停'}</span></button>` : ''}
+              ${activeWallTab !== 'slots' && surfState.localVideo && prefs.wallpaper === 'custom' ? `<button type="button" class="pm-mini-act" data-wall-video-toggle>${ic(surfState.wallVideoPaused ? 'sparkles' : 'clock', 11)}<span>${surfState.wallVideoPaused ? (surfState.videoReduced ? '本次播放' : '继续') : '暂停'}</span></button>` : ''}
               ${prefs.wallpaper !== 'off' ? `<span class="pm-pill-tag">${esc(activeWallBadge)}</span>` : ''}
               <button type="button" class="pm-mini-act" data-wall-pick="off" aria-pressed="${prefs.wallpaper === 'off'}">纯净哑光</button>
             </div>
@@ -3662,14 +3950,36 @@
             <div class="pm-grid-4">
               ${staticGrads.map(([id, g]) => `
                 <button type="button" class="pm-grad-card" data-wall-pick="${id}" aria-pressed="${prefs.wallpaper === id}">
-                  <i class="pm-grad-prev" style="background:${g.previewCss || g.css}"></i>
+                  <i class="pm-grad-prev" style="background:${(isLight ? (g.lightPreviewCss || g.lightCss) : '') || g.previewCss || g.css}"></i>
                   <strong>${esc(g.name)}</strong>
                 </button>`).join('')}
             </div>
             <span class="pm-sub-note">静态背景会随明暗模式调整，无需持续播放动画。</span>
           ` : `
+            ${(() => {
+              const byIdx = new Map(slots.map(s => [s.slot, s]));
+              const activeSlot = prefs.wallpaper === 'custom' && surfState.localName ? Number(surfState.wallSlot || prefs.wallSlot || 1) : 0;
+              const curRec = byIdx.get(activeSlot) || slots[0] || null;
+              const libOpen = this.wallLibOpen !== null ? this.wallLibOpen : (slots.length === 0);
+              const poolCount = count >= 2 ? count : slots.length;
+              return `
+            <div class="pm-wall-compact" data-wall-compact="true">
+              <div class="pm-wc-thumb">${curRec?.thumb ? `<img src="${curRec.thumb}" alt="">` : ic(curRec?.isVideo ? 'sparkles' : 'image', 13)}</div>
+              <div class="pm-wc-meta">
+                <strong>${curRec ? esc(curRec.name) : '暂无本地素材'}</strong>
+                <small>${curRec ? `${num(curRec.slot)} 槽 · ${curRec.isVideo ? '视频' : '图片'} · 已选 ${count}/${slots.length}` : '展开下方素材库上传图片或视频'}</small>
+              </div>
+              <div class="pm-wc-acts">
+                <button type="button" class="pm-mini-act" data-wall-step="-1" ${poolCount < 2 ? 'disabled' : ''} title="上一张">${ic('up', 10)}</button>
+                <button type="button" class="pm-mini-act" data-wall-step="1" ${poolCount < 2 ? 'disabled' : ''} title="下一张">${ic('down', 10)}</button>
+                ${surfState.localVideo && prefs.wallpaper === 'custom' ? `<button type="button" class="pm-mini-act" data-wall-video-toggle>${surfState.wallVideoPaused ? (surfState.videoReduced ? '本次播放' : '继续') : '暂停'}</button>` : ''}
+                <button type="button" class="pm-mini-act" data-wall-start aria-pressed="${prefs.wallRun}" ${!prefs.wallRun && count < 2 ? 'disabled' : ''}>${prefs.wallRun ? '停轮播' : '轮播'}·${count}</button>
+                <button type="button" class="pm-mini-act" data-toggle-wall-lib aria-expanded="${libOpen}">${libOpen ? '收起素材库' : '展开素材库'}</button>
+              </div>
+            </div>
+            ${libOpen ? `
             <div class="pm-darkroom-head">
-              <span class="pm-sub-lbl">勾选至少两张 · 长按拖动排序</span>
+              <span class="pm-sub-lbl">勾选至少两张 · 长按或 Alt+←/→ 排序</span>
               <span class="pm-darkroom-hint">每个文件 ≤40 MiB</span>
             </div>
             <div class="pm-srow">
@@ -3677,17 +3987,12 @@
                 <button data-shuffle="0" aria-pressed="${!prefs.wallShuffle}">顺序循环</button>
                 <button data-shuffle="1" aria-pressed="${prefs.wallShuffle}">随机播放</button>
               </div>
-              <button class="pm-mini-act" data-wall-start aria-pressed="${prefs.wallRun}" ${!prefs.wallRun && count < 2 ? 'disabled' : ''}>${prefs.wallRun ? '停止轮播' : '开始轮播'} · ${count}</button>
-            </div>
-            <div class="pm-srow"><span class="pm-sub-note">图片停留时间 · 视频播完切换</span>
               <select class="pm-mini-act" data-pref-select="wallSeconds" aria-label="图片停留时间">
                 ${[5,10,15,30,60,300].map(t => `<option value="${t}" ${prefs.wallSeconds === t ? 'selected' : ''}>${t < 60 ? t+' 秒' : t/60+' 分钟'}</option>`).join('')}
               </select>
             </div>
             <div class="pm-slot-grid">
               ${(() => {
-                const byIdx = new Map(slots.map(s => [s.slot, s]));
-                const activeSlot = prefs.wallpaper === 'custom' && surfState.localName ? Number(surfState.wallSlot || prefs.wallSlot || 1) : 0;
                 const dBind = Number(prefs.wallSlotDark || 0);
                 const lBind = Number(prefs.wallSlotLight || 0);
                 return cells.map(idx => {
@@ -3718,7 +4023,8 @@
                   </div>`;
                 }).join('');
               })()}
-            </div>
+            </div>` : ''}`;
+            })()}
           `}
           ${activeWallTab === 'slots' ? (surfState.wallMirrors || []).filter(s => s.localOnly || s.backupVersion).map(s => `
             <div class="pm-srow pm-recovery">
@@ -3727,50 +4033,7 @@
             </div>`).join('') : ''}
           ${this.wallNotice ? `<div class="pm-notice">${esc(this.wallNotice)}</div>` : ''}
         </section>
-
-        <section class="pm-card">
-          <div class="pm-card-head">
-            <h3>透明度与背景效果</h3>
-            ${look ? `<span class="pm-pill-tag">仅当前壁纸 · ${num(surfState.wallSlot)}</span>` : ''}
-            ${prefs.wallpaper === 'off' ? '<span class="pm-pill-tag">当前纯净哑光</span>' : ''}
-          </div>
-          ${look ? `
-            <div class="pm-srow"><span>显示方式</span>
-              <div class="pm-mini-seg" role="group" aria-label="壁纸显示方式">
-                ${[['cover','铺满'],['contain','完整显示'],['scale-down','原始大小']].map(([id, name]) =>
-                  `<button type="button" data-wall-fit="${id}" aria-pressed="${look.fit === id}">${name}</button>`).join('')}
-              </div>
-            </div>
-            <span class="pm-sub-note">${look.fit === 'cover' ? '铺满窗口，画面边缘可能被裁切。' : look.fit === 'contain' ? '等比缩放，保留完整画面，边缘可能留空。' : '小图和视频不放大，超出窗口时等比缩小。'}</span>
-            <div class="pm-sliders" data-local-look>
-              ${this.renderSlider({ key: 'wallBlur', label: '壁纸模糊', min: 0, max: 32, value: look.wallBlur, unit: 'px' })}
-              ${this.renderSlider({ key: 'wallDim', label: '壁纸压暗', min: 0, max: 80, value: look.wallDim, unit: '%' })}
-              ${this.renderSlider({ key: 'convScrim', label: '聊天画布遮罩', min: 0, max: 100, value: look.convScrim, unit: '%' })}
-            </div>` : ''}
-          <div class="pm-sliders">
-            ${look ? '' : this.renderSlider({ key: 'convScrim', label: '画布不透明度', min: 30, max: 94, value: prefs.convScrim, unit: '%' })}
-            ${this.renderSlider({ key: 'panelOpacity', label: '通用面板不透明度', min: 45, max: 98, value: prefs.panelOpacity ?? 82, unit: '%' })}
-          </div>
-          ${look ? '' : `<div class="pm-fold" data-open="${Boolean(wallTuneOpen)}">
-            <button type="button" class="pm-fold-head" data-toggle-wall-tune aria-expanded="${Boolean(wallTuneOpen)}">
-              <span>模糊与暗角微调</span>
-              <span class="pm-fold-r"><span>${prefs.wallBlur}px · ${prefs.wallDim}%</span>${ic('chevronDown', 12)}</span>
-            </button>
-            ${wallTuneOpen ? `
-              <div class="pm-sliders">
-                ${this.renderSlider({ key: 'wallBlur', label: '背板模糊', min: 0, max: 32, value: prefs.wallBlur, unit: 'px', dim: prefs.wallpaper === 'off' })}
-                ${this.renderSlider({ key: 'wallDim', label: '暗角压暗', min: 0, max: 80, value: prefs.wallDim, unit: '%', dim: prefs.wallpaper === 'off' })}
-              </div>` : ''}
-          </div>`}
-        </section>
-        <section class="pm-card">
-          <div class="pm-srow"><strong>输入框与右侧浮窗</strong><button class="pm-mini-act" data-glass-reset>恢复跟随主题</button></div>
-          ${[['input','输入框'],['dock','右侧浮窗']].map(([key,name])=>`
-            <div class="pm-sliders">
-              ${this.renderSlider({key:key+'Opacity', label:name+'不透明度', min:0, max:100, value:prefs[key+'Opacity'] ?? (key==='input' ? 95 : prefs.panelOpacity),unit:'%'})}
-              ${this.renderSlider({key:key+'Blur', label:name+'背景模糊', min:0, max:32, value:prefs[key+'Blur'] ?? (key==='input' ? 16 : 20),unit:'px'})}
-            </div>`).join('')}
-        </section>
+        ${glassPanelHtml}
       `;
 
       const sidebarMotion = (key, label, strengthLabel) => {
@@ -3848,9 +4111,9 @@
           <div class="pm-settings-grid">
             <label class="pm-srow"><span>分组、项目与会话状态图标</span><input type="checkbox" role="switch" data-pref-bool="sidebarBadges" ${prefs.sidebarBadges !== false ? 'checked' : ''}></label>
             <div class="pm-div"></div>
-            ${sidebarMotion('groupDots', '折叠分组 · 三颗光点动画', '光点强度')}
+            ${sidebarMotion('groupDots', '折叠分组 · 气泡动画', '动画强度')}
             <div class="pm-div"></div>
-            ${sidebarMotion('statusRing', '项目与会话 · 圆环动画', '圆环强度')}
+            ${sidebarMotion('statusRing', '项目与会话 · 气泡动画', '动画强度')}
             <div class="pm-sub-note">关闭动画或将强度调至 0 时保留静态图标。关闭状态图标可恢复原生显示。</div>
           </div>
         </section>
@@ -4106,9 +4369,13 @@
     }
 
     destroy() {
+      if (this._liveRaf) { cancelAnimationFrame(this._liveRaf); this._liveRaf = 0; }
+      if (this._liveCommitTimer) { clearTimeout(this._liveCommitTimer); this._liveCommitTimer = 0; }
+      this._livePatch = {};
       this.endSort?.();
       this.stopDockPreview?.();
       window.removeEventListener('blur', this.stopDockPreview);
+      if (this._onOutsidePointerDown) window.removeEventListener('pointerdown', this._onOutsidePointerDown, true);
       this.clearPromptHistory();
       clearTimeout(this._syncTimer);
       clearInterval(this._pomoTick);

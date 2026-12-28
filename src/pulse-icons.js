@@ -70,5 +70,41 @@
     return `<svg${c} width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
   }
 
-  window.__CodexPulseIcons = { ic, PATHS };
+  // The sidebar and dock live in different style roots. Share the geometry,
+  // ink and motion, and let each owner opt its badges into animation.
+  const bubble = (kind, mark) => `<svg class="prd-st-ic is-${kind}" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="psb-shell" fill="currentColor" fill-opacity=".052" stroke-width="1.38" d="M4.92 1.9h6.16a3.62 3.62 0 0 1 3.62 3.62v3.37a3.62 3.62 0 0 1-3.62 3.62H7.03L3.5 14.6v-2.38a3.63 3.63 0 0 1-2.2-3.33V5.52A3.62 3.62 0 0 1 4.92 1.9Z"/><g class="psb-symbol" stroke-width="1.5">${mark}</g></svg>`;
+  const statusBubbles = {
+    running: bubble('run', '<path class="psb-write" d="M4.75 5.75h7" stroke-dasharray="7"/><path class="psb-write" d="M4.75 8.75h4.4" stroke-dasharray="4.4"/>'),
+    waiting: bubble('wait', '<path class="psb-wait" d="M6.46 5.63a1.56 1.56 0 0 1 3.08.36c0 1.26-1.54 1.26-1.54 2.15M8 10v.15" stroke-width="1.36"/>'),
+    error: bubble('err', '<path class="psb-err" d="M8 4.42v3.44M8 9.9v.15" stroke-width="1.59"/>'),
+    completed: bubble('ok', '<path class="psb-ok" d="m4.65 7.35 2.25 2.3 4.7-5" stroke-width="1.78" stroke-dasharray="10"/>'),
+    stopped: bubble('stop', '<rect class="psb-stop" x="5.7" y="4.95" width="4.6" height="4.6" rx="1" stroke="none" fill="currentColor"/>'),
+    unread: bubble('new', '<path d="M5.4 7.25h5.2" stroke-width="1.4"/>')
+  };
+  const bubbleCss = `
+    html[data-pulse-light],:host([data-light="true"]){
+      --psb-live:#38535d;--psb-wait:#945e17;--psb-err:#b54739;--psb-ok:#26785e;--psb-stop:#677174;--psb-new:#24383d;--psb-inverse:#fff
+    }
+    .prd-st-ic{display:block;flex:none;color:var(--psb-live,#c4d1d6)}
+    .prd-st-ic.is-wait{color:var(--psb-wait,#e2b778)}
+    .prd-st-ic.is-err{color:var(--psb-err,#e98d80)}
+    .prd-st-ic.is-ok{color:var(--psb-ok,#86c4ac)}
+    .prd-st-ic.is-stop{color:var(--psb-stop,#9ba3a6)}
+    .prd-st-ic.is-new{color:var(--psb-new,#e4e9e9)}
+    [data-unread="true"]>.prd-st-ic .psb-shell{stroke-width:.7;fill-opacity:1}
+    [data-unread="true"]>.prd-st-ic .psb-symbol{color:var(--psb-inverse,#151a1c);stroke:currentColor}
+    .psb-err{transform-origin:8px 7.25px}
+    @keyframes cpSbWrite{0%,100%{stroke-dashoffset:4.5}38%,78%{stroke-dashoffset:0}}
+    @keyframes cpSbFinish{0%,29%,100%{stroke-dashoffset:3.2}65%,72%{stroke-dashoffset:0}}
+    @keyframes cpSbBreath{0%,100%{opacity:calc(1 - .3 * var(--cp-m,var(--cp-ring,.6)))}50%{opacity:1}}
+    @keyframes cpSbCheck{from{stroke-dashoffset:10}}
+    @media (prefers-reduced-motion:no-preference){
+      .psb-write{animation:var(--psb-write,none) var(--psb-speed,2s) ease-in-out infinite var(--cp-playback,running)}
+      .psb-write+.psb-write{animation-name:var(--psb-finish,none)}
+      .prd-st-ic.is-wait{animation:var(--psb-breathe,none) 3s ease-in-out infinite var(--cp-playback,running)}
+      .psb-ok{animation:var(--psb-check,none) .35s ease-out var(--cp-playback,running)}
+    }
+  `;
+
+  window.__CodexPulseIcons = { ic, PATHS, statusBubbles, bubbleCss };
 })();

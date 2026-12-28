@@ -905,6 +905,7 @@ class CdpInjector extends EventEmitter {
     targetMatcher = null,
     connectTimeoutMs = 4000,
     commandTimeoutMs = 5000,
+    loadingPauseTimeoutMs = 1200,
     SessionClass = CdpSession,
     httpGet = httpGetJson,
     portOwnerVerifier = null,
@@ -919,6 +920,7 @@ class CdpInjector extends EventEmitter {
     this.targetMatcher = targetMatcher;
     this.connectTimeoutMs = connectTimeoutMs;
     this.commandTimeoutMs = commandTimeoutMs;
+    this.loadingPauseTimeoutMs = Math.max(20, Number(loadingPauseTimeoutMs) || 1200);
     this.SessionClass = SessionClass || CdpSession;
     this.httpGet = typeof httpGet === 'function' ? httpGet : httpGetJson;
     this.portOwnerVerifier = typeof portOwnerVerifier === 'function' ? portOwnerVerifier : null;
@@ -941,17 +943,13 @@ class CdpInjector extends EventEmitter {
   }
 
   get session() {
-    let best = null;
-    for (const entry of this.sessions.values()) {
-      if (!entry.session || entry.session.closed) continue;
-      if (!best || entry.lastActiveAt >= best.lastActiveAt) best = entry;
-    }
-    return best ? best.session : null;
+    return this._getPrimaryEntry()?.session || null;
   }
 
   set session(val) {
     if (!val) {
       for (const entry of this.sessions.values()) {
+        this._clearEntryTimers(entry);
         try { entry.session?.close(); } catch {}
       }
       this.sessions.clear();
@@ -967,11 +965,7 @@ class CdpInjector extends EventEmitter {
   }
 
   get primaryInfo() {
-    let best = null;
-    for (const entry of this.sessions.values()) {
-      if (!entry.session || entry.session.closed) continue;
-      if (!best || entry.lastActiveAt >= best.lastActiveAt) best = entry;
-    }
+    const best = this._getPrimaryEntry();
     return best ? { targetId: best.id, port: best.port, title: best.title, url: best.url } : null;
   }
 
@@ -1032,8 +1026,60 @@ class CdpInjector extends EventEmitter {
     return discoverPortByProcess(this.targetMatcher, endpointOpts);
   }
 
+  _clearEntryTimers(entry) {
+    if (!entry) return;
+    if (entry.loadingPauseTimer) {
+      clearTimeout(entry.loadingPauseTimer);
+      entry.loadingPauseTimer = null;
+    }
+  }
+
+  _isEntryAlive(entry) {
+    return Boolean(entry && entry.session && !entry.session.closed && entry.verified !== false && !entry.invalidated);
+  }
+
   _isEntryPushable(entry) {
-    return Boolean(entry && entry.session && !entry.session.closed && entry.verified !== false && !entry.navigating && !entry.invalidated);
+    return Boolean(this._isEntryAlive(entry) && !entry.navigating && !entry.loadingPaused);
+  }
+
+  _getPrimaryEntry() {
+    let best = null;
+    for (const entry of this.sessions.values()) {
+      if (!entry.session || entry.session.closed) continue;
+      if (!best || (entry.lastActiveAt || 0) >= (best.lastActiveAt || 0)) best = entry;
+    }
+    return best;
+  }
+
+  _normalizeUiThreadInfo(info) {
+    const tid = (info && typeof info.threadId === 'string' && /^[0-9a-f-]{16,}$/i.test(info.threadId)) ? info.threadId : null;
+    const isNewChat = Boolean(info?.isNewChat && !tid);
+    const title = typeof info?.title === 'string' ? info.title.trim().slice(0, 80) : '';
+    const project = isNewChat && typeof info?.project === 'string' ? info.project.trim().slice(0, 180) : '';
+    return (tid || isNewChat) ? { threadId: tid, isNewChat, title, ...(project ? { project } : {}) } : null;
+  }
+
+  _uiThreadSig(info) {
+    const norm = this._normalizeUiThreadInfo(info);
+    return norm ? `${norm.threadId || ''}|${norm.isNewChat ? '1' : '0'}|${norm.project || ''}` : '';
+  }
+
+  _extractUiThreadFromUrl(rawUrl) {
+    const parsed = parseTargetUrl(rawUrl);
+    if (!parsed) return null;
+    const candidates = [
+      parsed.pathname || '',
+      parsed.hash ? parsed.hash.slice(1) : '',
+      ...parsed.searchParams.getAll('initialRoute')
+    ];
+    for (const raw of candidates) {
+      const route = String(raw || '').trim();
+      if (!route) continue;
+      const m = route.match(/^\/?(?:local|threads?)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i);
+      if (m && m[1]) return { threadId: m[1], isNewChat: false, title: '' };
+      if (/^\/?new(?:[/?#]|$)/i.test(route)) return { threadId: null, isNewChat: true, title: '新对话' };
+    }
+    return null;
   }
 
   _evalParams(expression, entryOrCtxId = null, extra = {}) {
@@ -1060,6 +1106,10 @@ class CdpInjector extends EventEmitter {
   _buildDomUiThreadProbeExpr() {
     return `(() => {
       try {
+        const home = document.querySelector('[class*="Greeting-"],[data-pulse-home-greeting]');
+        if (home?.getClientRects().length && (home.querySelector('button.underline') || !document.querySelector('[data-conversation-role],[data-virtualized-turn]')) && !home.closest('[hidden],[aria-hidden="true"],[inert]')) {
+          return { threadId:null, isNewChat:true, title:'新对话', project:home.querySelector('button.underline')?.textContent?.trim() || '' };
+        }
         const hasSidebar = Boolean(document.querySelector('aside [data-sidebar-archive-thread-id], aside [data-app-action-sidebar-thread-id]'));
         if (!hasSidebar) return null;
         const rows = document.querySelectorAll('aside [data-app-action-sidebar-thread-active="true"], aside [data-app-action-sidebar-thread-selected="true"], aside [aria-current="page"][data-sidebar-archive-thread-id], aside [aria-current="page"][data-app-action-sidebar-thread-id]');
@@ -1098,7 +1148,7 @@ class CdpInjector extends EventEmitter {
       return { ok: false, reason: 'target-mismatch', targetId, url: page?.url || '' };
     }
     const prev = this.sessions.get(targetId);
-    if (prev && this._isEntryPushable(prev)) {
+    if (prev && this._isEntryAlive(prev)) {
       return { ok: true, already: true, targetId, port: prev.port, title: prev.title, url: prev.url };
     }
     const inflight = this.pendingAttaches.get(targetId);
@@ -1106,7 +1156,7 @@ class CdpInjector extends EventEmitter {
       return inflight.promise;
     }
 
-    const record = { gen, session: null, mainContextId: null, injected: false, promise: null };
+    const record = { gen, session: null, mainContextId: null, injected: false, cancelWait: null, promise: null };
     const runAttach = async () => {
       const session = new this.SessionClass(page.webSocketDebuggerUrl, {
         connectTimeoutMs: this.connectTimeoutMs,
@@ -1114,16 +1164,46 @@ class CdpInjector extends EventEmitter {
       });
       record.session = session;
       let mainFrameId = null;
+      let mainLoaderId = null;
       let mainContextId = null;
       let docInvalidated = false;
       let registeredEntry = null;
       const bufferedInitCommands = [];
       let capturedUiThread = null;
       let capturedSideThread = null;
+      let liveUrl = String(page.url || '');
+      let liveTitle = String(page.title || '');
+      const docToken = `${gen}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 10)}`;
+      let trackDocToken = false;
+      let attachLoadPaused = false;
+      let attachLoadSeq = 0;
+      const attachPendingLoadFrames = new Set();
+      let attachLoadSettledSeq = 0;
+      let attachSameDocUrl = '';
+      let attachWaitWake = null;
+
+      const wakeAttachWait = () => {
+        const fn = attachWaitWake;
+        attachWaitWake = null;
+        if (fn) fn();
+      };
+      record.cancelWait = wakeAttachWait;
+
+      const markAttachInvalidated = () => {
+        docInvalidated = true;
+        wakeAttachWait();
+      };
 
       const isStale = () => this.stopped || gen !== this.generation || session.closed || docInvalidated;
       const rollback = async () => {
         docInvalidated = true;
+        wakeAttachWait();
+        if (registeredEntry) {
+          this._clearEntryTimers(registeredEntry);
+          registeredEntry.loadingPaused = false;
+          registeredEntry.loadingPausedSince = 0;
+          registeredEntry.pendingSnapshotResume = null;
+        }
         if (this.sessions.get(targetId)?.session === session) this.sessions.delete(targetId);
         if (record.injected && !session.closed) {
           await this._teardownSessionSafe(session, mainContextId, 600);
@@ -1134,6 +1214,13 @@ class CdpInjector extends EventEmitter {
 
       const invalidateActiveEntry = () => {
         docInvalidated = true;
+        wakeAttachWait();
+        if (registeredEntry) {
+          this._clearEntryTimers(registeredEntry);
+          registeredEntry.loadingPaused = false;
+          registeredEntry.loadingPausedSince = 0;
+          registeredEntry.pendingSnapshotResume = null;
+        }
         const cur = registeredEntry && this.sessions.get(targetId)?.session === session ? registeredEntry : null;
         if (!cur || cur.invalidated) return;
         cur.invalidated = true;
@@ -1145,8 +1232,214 @@ class CdpInjector extends EventEmitter {
         void this._teardownSessionSafe(session, cur.mainContextId, 500);
       };
 
+      const verifyLiveDocument = async (expectedFrameId, expectedLoaderId, expectedCtxId, expectedDocToken, checkDocToken, requiresMounted, candidateUrl = '') => {
+        if (this.stopped || gen !== this.generation || session.closed || docInvalidated) return null;
+        if (registeredEntry && (registeredEntry.invalidated || this.sessions.get(targetId)?.session !== session)) return null;
+        const probeTimeout = Math.min(this.commandTimeoutMs, 1000);
+        try {
+          const ft = await session.send('Page.getFrameTree', {}, probeTimeout);
+          if (this.stopped || gen !== this.generation || session.closed || docInvalidated) return null;
+          if (registeredEntry && (registeredEntry.invalidated || this.sessions.get(targetId)?.session !== session)) return null;
+          const frame = ft?.frameTree?.frame;
+          if (!frame || frame.id !== expectedFrameId) return null;
+          if (expectedLoaderId && frame.loaderId !== expectedLoaderId) return null;
+          const rawFrameUrl = String(frame.url || '');
+          const rawFrag = String(frame.urlFragment || '');
+          const frameUrl = rawFrag && !rawFrameUrl.includes('#') ? `${rawFrameUrl}${rawFrag}` : rawFrameUrl;
+          const curTitle = registeredEntry ? registeredEntry.title : liveTitle;
+          if (frameUrl && !isOfficialCodexTargetPage({ ...page, url: frameUrl, title: curTitle }, this.targetMatcher, port)) {
+            return null;
+          }
+          const probe = await session.send('Runtime.evaluate', this._evalParams(
+            `({ url: String(location.href || ""), title: String(document.title || ""), ready: String(document.readyState || ""), mounted: Boolean(window.__CODEX_PULSE_MOUNTED__), avatar: ${AVATAR_OVERLAY_CHECK}, sameDoc: document.__codexPulseDocToken === ${JSON.stringify(expectedDocToken)} })`,
+            expectedCtxId,
+            { returnByValue: true, silent: true }
+          ), probeTimeout);
+          if (this.stopped || gen !== this.generation || session.closed || docInvalidated) return null;
+          if (registeredEntry && (registeredEntry.invalidated || this.sessions.get(targetId)?.session !== session)) return null;
+          if (probe?.exceptionDetails || !probe?.result?.value || typeof probe.result.value !== 'object') return null;
+          const v = probe.result.value;
+          if (v.avatar) return null;
+          if (checkDocToken && v.sameDoc !== true) return null;
+          if (requiresMounted && !v.mounted) return null;
+          const checkedUrl = String(v.url || candidateUrl || '');
+          const checkedTitle = String(v.title || curTitle || '');
+          if (!isOfficialCodexTargetPage({ ...page, url: checkedUrl, title: checkedTitle }, this.targetMatcher, port)) {
+            return null;
+          }
+          return {
+            url: String((checkDocToken ? (v.url || candidateUrl) : (candidateUrl || v.url)) || ''),
+            title: checkedTitle
+          };
+        } catch {
+          return null;
+        }
+      };
+
+      const probeLiveUiThread = async (expectedCtxId, verifiedUrl = '') => {
+        if (this.stopped || gen !== this.generation || session.closed || docInvalidated) {
+          return { ok: false, uiThread: null };
+        }
+        if (registeredEntry && (registeredEntry.invalidated || this.sessions.get(targetId)?.session !== session)) {
+          return { ok: false, uiThread: null };
+        }
+        const probeTimeout = Math.min(this.commandTimeoutMs, 1000);
+        try {
+          const uiProbe = await session.send('Runtime.evaluate', this._evalParams(
+            this._buildDomUiThreadProbeExpr(),
+            expectedCtxId,
+            { returnByValue: true, silent: true }
+          ), probeTimeout);
+          if (uiProbe?.exceptionDetails) return { ok: false, uiThread: null };
+          if (uiProbe?.result?.value && typeof uiProbe.result.value === 'object') {
+            const norm = this._normalizeUiThreadInfo(uiProbe.result.value);
+            if (norm) return { ok: true, uiThread: norm };
+          }
+          return { ok: true, uiThread: this._extractUiThreadFromUrl(verifiedUrl) };
+        } catch {
+          return { ok: false, uiThread: null };
+        }
+      };
+
+      const verifyAndResumeIfSameDoc = async (seq, candidateUrl = '') => {
+        try {
+          const cur = registeredEntry;
+          if (!cur || cur.invalidated || session.closed || this.stopped || gen !== this.generation) return;
+          if (this.sessions.get(targetId)?.session !== session) return;
+          if (!cur.loadingPaused || seq !== cur.loadingEventSeq) return;
+          cur.loadingVerifyInFlight = seq;
+          const verified = await verifyLiveDocument(
+            cur.mainFrameId,
+            cur.mainLoaderId,
+            cur.mainContextId,
+            cur.docToken,
+            cur.trackDocToken,
+            cur.requiresMounted,
+            candidateUrl
+          );
+          if (cur.invalidated || session.closed || this.stopped || gen !== this.generation) return;
+          if (this.sessions.get(targetId)?.session !== session) return;
+          if (!cur.loadingPaused || seq !== cur.loadingEventSeq) return;
+          if (!verified) {
+            invalidateActiveEntry();
+            return;
+          }
+          const uiRes = await probeLiveUiThread(cur.mainContextId, verified.url || candidateUrl || cur.url);
+          if (cur.invalidated || session.closed || this.stopped || gen !== this.generation) return;
+          if (this.sessions.get(targetId)?.session !== session) return;
+          if (!cur.loadingPaused || seq !== cur.loadingEventSeq) return;
+          if (!uiRes.ok) {
+            invalidateActiveEntry();
+            return;
+          }
+          let uiChanged = false;
+          if (uiRes.uiThread) {
+            uiChanged = this.setTargetUiThread(targetId, uiRes.uiThread, { releaseLock: false });
+          }
+          this._clearEntryTimers(cur);
+          cur.loadingPaused = false;
+          cur.loadingPausedSince = 0;
+          cur.navigating = false;
+          cur.loadingVerifyInFlight = 0;
+          if (verified.url) cur.url = verified.url;
+          if (verified.title) cur.title = verified.title;
+          const pendingSnap = cur.pendingSnapshotResume;
+          cur.pendingSnapshotResume = null;
+          if ((uiChanged || pendingSnap) && this._isEntryPushable(cur)) {
+            try {
+              let snap = null;
+              if (pendingSnap?.isBuilder && typeof pendingSnap.builder === 'function') {
+                snap = pendingSnap.builder(targetId, cur);
+              } else if (typeof this.snapshotBuilder === 'function') {
+                snap = this.snapshotBuilder(targetId, cur);
+              } else if (pendingSnap) {
+                snap = this.latestSnapshot;
+              }
+              if (snap) {
+                if (targetId === this.primaryTargetId && (pendingSnap?.isBuilder || typeof this.snapshotBuilder === 'function')) {
+                  this.latestSnapshot = snap;
+                }
+                this.pushSnapshotTo(targetId, snap, Boolean(pendingSnap?.force || (uiChanged && cur.drawerOpen)));
+              }
+            } catch {}
+          }
+        } catch {}
+      };
+
+      const pauseEntryForLoading = () => {
+        const cur = registeredEntry;
+        if (!cur || cur.invalidated || session.closed || this.stopped || gen !== this.generation) return;
+        if (this.sessions.get(targetId)?.session !== session) return;
+        if (!cur.loadingPaused) cur.loadingPausedSince = Date.now();
+        cur.loadingPaused = true;
+        cur.navigating = true;
+        cur.loadingEventSeq += 1;
+        cur.loadingVerifyInFlight = 0;
+        if (!cur.loadingPauseTimer) {
+          const elapsed = cur.loadingPausedSince ? Math.max(0, Date.now() - cur.loadingPausedSince) : 0;
+          const remaining = Math.max(1, this.loadingPauseTimeoutMs - elapsed);
+          cur.loadingPauseTimer = setTimeout(() => {
+            cur.loadingPauseTimer = null;
+            if (!cur.invalidated && cur.loadingPaused) {
+              invalidateActiveEntry();
+            }
+          }, remaining);
+        }
+      };
+
+      const settleAttachLoading = async (requiresMounted) => {
+        const startedAt = Date.now();
+        while (attachLoadPaused) {
+          if (isStale()) return false;
+          const seq = attachLoadSeq;
+          if (attachLoadSettledSeq < seq) {
+            const remaining = this.loadingPauseTimeoutMs - Math.max(0, Date.now() - startedAt);
+            if (remaining <= 0) return false;
+            const settled = await new Promise(resolve => {
+              let done = false;
+              const finish = ok => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                if (attachWaitWake === onWake) attachWaitWake = null;
+                resolve(ok);
+              };
+              const onWake = () => finish(true);
+              const timer = setTimeout(() => finish(false), remaining);
+              attachWaitWake = onWake;
+              if (isStale() || attachLoadSettledSeq >= seq) finish(true);
+            });
+            if (isStale()) return false;
+            if (attachLoadSeq !== seq) continue;
+            if (!settled) return false;
+          }
+          const verified = await verifyLiveDocument(
+            mainFrameId,
+            mainLoaderId,
+            mainContextId,
+            docToken,
+            trackDocToken,
+            requiresMounted,
+            attachSameDocUrl
+          );
+          if (isStale()) return false;
+          if (attachLoadSeq !== seq) continue;
+          if (!verified) return false;
+          if (verified.url) {
+            liveUrl = verified.url;
+            attachSameDocUrl = verified.url;
+          }
+          if (verified.title) liveTitle = verified.title;
+          attachLoadPaused = false;
+          return true;
+        }
+        return !isStale();
+      };
+
+      session.on('close', wakeAttachWait);
+
       // Register lifecycle, execution-context & binding listeners BEFORE Runtime.enable / injectScript
-      // so initial setUiThread is never missed and any main-document navigation immediately invalidates the entry.
+      // so initial setUiThread is never missed and any real main-document navigation immediately invalidates the entry.
       session.on('Runtime.executionContextCreated', ev => {
         const ctx = ev?.context;
         if (!ctx || !ctx.auxData?.isDefault) return;
@@ -1155,6 +1448,8 @@ class CdpInjector extends EventEmitter {
             if (registeredEntry.mainContextId != null && ctx.id !== registeredEntry.mainContextId) {
               invalidateActiveEntry();
             }
+          } else if (mainContextId != null && ctx.id !== mainContextId) {
+            markAttachInvalidated();
           } else {
             mainContextId = ctx.id;
             record.mainContextId = ctx.id;
@@ -1165,18 +1460,35 @@ class CdpInjector extends EventEmitter {
         const curCtxId = registeredEntry ? registeredEntry.mainContextId : mainContextId;
         if (curCtxId != null && ev?.executionContextId === curCtxId) {
           if (registeredEntry) invalidateActiveEntry();
-          else docInvalidated = true;
+          else markAttachInvalidated();
         }
       });
       session.on('Runtime.executionContextsCleared', () => {
         if (registeredEntry) invalidateActiveEntry();
-        else docInvalidated = true;
+        else markAttachInvalidated();
       });
       session.on('Page.frameStartedLoading', ev => {
         const curFrameId = registeredEntry ? registeredEntry.mainFrameId : mainFrameId;
-        if (!curFrameId || !ev?.frameId || ev.frameId === curFrameId) {
-          if (registeredEntry) invalidateActiveEntry();
-          else docInvalidated = true;
+        if (curFrameId && ev?.frameId && ev.frameId !== curFrameId) return; // Ignore subframes
+        if (registeredEntry) {
+          pauseEntryForLoading();
+        } else {
+          attachLoadPaused = true;
+          attachLoadSeq += 1;
+          if (!mainFrameId) attachPendingLoadFrames.add(ev?.frameId ? String(ev.frameId) : '');
+        }
+      });
+      session.on('Page.frameStoppedLoading', ev => {
+        const curFrameId = registeredEntry ? registeredEntry.mainFrameId : mainFrameId;
+        if (!curFrameId) return;
+        if (ev?.frameId && ev.frameId !== curFrameId) return; // Ignore subframes
+        if (registeredEntry) {
+          if (registeredEntry.loadingPaused && registeredEntry.loadingVerifyInFlight !== registeredEntry.loadingEventSeq) {
+            void verifyAndResumeIfSameDoc(registeredEntry.loadingEventSeq, '');
+          }
+        } else if (attachLoadPaused) {
+          attachLoadSettledSeq = attachLoadSeq;
+          wakeAttachWait();
         }
       });
       session.on('Page.frameNavigated', ev => {
@@ -1185,13 +1497,35 @@ class CdpInjector extends EventEmitter {
         if (registeredEntry) {
           invalidateActiveEntry();
         } else {
-          docInvalidated = true;
+          markAttachInvalidated();
         }
       });
       session.on('Page.navigatedWithinDocument', ev => {
-        if (ev?.frameId !== (registeredEntry?.mainFrameId ?? mainFrameId)) return;
-        const url = parseTargetUrl(ev?.url);
-        if (url && isAvatarOverlay(url)) invalidateActiveEntry();
+        const curFrameId = registeredEntry ? registeredEntry.mainFrameId : mainFrameId;
+        if (!curFrameId || ev?.frameId !== curFrameId) return; // Ignore subframes
+        const nextUrl = typeof ev?.url === 'string' ? ev.url : '';
+        if (nextUrl) {
+          const curTitle = registeredEntry ? registeredEntry.title : liveTitle;
+          if (!isOfficialCodexTargetPage({ ...page, url: nextUrl, title: curTitle }, this.targetMatcher, port)) {
+            if (registeredEntry) invalidateActiveEntry();
+            else markAttachInvalidated();
+            return;
+          }
+        }
+        if (registeredEntry) {
+          if (registeredEntry.loadingPaused) {
+            registeredEntry.loadingEventSeq += 1;
+            void verifyAndResumeIfSameDoc(registeredEntry.loadingEventSeq, nextUrl);
+          } else if (nextUrl) {
+            registeredEntry.url = nextUrl;
+          }
+        } else {
+          if (nextUrl) attachSameDocUrl = nextUrl;
+          if (attachLoadPaused) {
+            attachLoadSettledSeq = attachLoadSeq;
+            wakeAttachWait();
+          }
+        }
       });
       session.on('Runtime.bindingCalled', ev => {
         if (ev?.name !== '__codexPulseSend') return;
@@ -1206,12 +1540,12 @@ class CdpInjector extends EventEmitter {
           if (!cur || cur.session !== session || !this._isEntryPushable(cur)) return;
           cur.lastActiveAt = Date.now();
           this.emit('command', parsed, targetId);
-        } else if (!docInvalidated) {
+        } else if (!docInvalidated && !attachLoadPaused) {
           if (parsed?.type === 'setUiThread') {
             capturedUiThread = {
               threadId: parsed.threadId || null,
               isNewChat: Boolean(parsed.isNewChat),
-              title: parsed.title || ''
+              title: parsed.title || '', project: parsed.project
             };
           } else if (parsed?.type === 'setSideThread') {
             capturedSideThread = (typeof parsed.threadId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parsed.threadId))
@@ -1238,6 +1572,11 @@ class CdpInjector extends EventEmitter {
 
         const ft = await session.send('Page.getFrameTree');
         mainFrameId = ft?.frameTree?.frame?.id || null;
+        mainLoaderId = ft?.frameTree?.frame?.loaderId || null;
+        if (attachLoadPaused && mainFrameId && attachPendingLoadFrames.size > 0 && !attachPendingLoadFrames.has(mainFrameId) && !attachPendingLoadFrames.has('')) {
+          attachLoadPaused = false;
+        }
+        attachPendingLoadFrames.clear();
         if (!mainFrameId || isStale()) {
           await rollback();
           if (!mainFrameId) this._recordTargetFail(targetId);
@@ -1255,10 +1594,8 @@ class CdpInjector extends EventEmitter {
         }
 
         // Strict live URL verification on current main frame default execution context
-        let liveUrl = '';
-        let liveTitle = '';
         const pre = await session.send('Runtime.evaluate', this._evalParams(
-          `({ url: String(location.href || ""), title: String(document.title || ""), ready: String(document.readyState || ""), avatar: ${AVATAR_OVERLAY_CHECK} })`,
+          `(() => { try { Object.defineProperty(document, '__codexPulseDocToken', { value: ${JSON.stringify(docToken)}, configurable: true }); } catch {} return { url: String(location.href || ""), title: String(document.title || ""), ready: String(document.readyState || ""), avatar: ${AVATAR_OVERLAY_CHECK}, sameDoc: document.__codexPulseDocToken === ${JSON.stringify(docToken)} }; })()`,
           mainContextId,
           { returnByValue: true }
         ));
@@ -1267,6 +1604,7 @@ class CdpInjector extends EventEmitter {
           this._recordTargetFail(targetId);
           return { ok: false, reason: 'probe-failed', targetId };
         }
+        trackDocToken = pre.result.value.sameDoc === true;
         liveUrl = String(pre.result.value.url || '');
         liveTitle = String(pre.result.value.title || page.title || '');
         if (pre.result.value.avatar || !isOfficialCodexTargetPage({ ...page, url: liveUrl, title: liveTitle }, this.targetMatcher, port)) {
@@ -1328,10 +1666,43 @@ class CdpInjector extends EventEmitter {
           }
         }
 
+        // Sync real current UI thread AFTER settling any attach-time loading pause,
+        // and re-settle if another same-doc loading pause arrives during the UI probe.
+        let needUiProbe = !capturedUiThread || Boolean(attachSameDocUrl);
+        let sawAttachLoadPause = false;
+        while (!isStale()) {
+          if (attachLoadPaused) {
+            sawAttachLoadPause = true;
+            if (!(await settleAttachLoading(Boolean(this.injectScript)))) {
+              await rollback();
+              return { ok: false, reason: this.stopped ? 'stopped' : 'stale-attach', targetId };
+            }
+            needUiProbe = true;
+          }
+          if (needUiProbe && !isStale()) {
+            const seqBeforeProbe = attachLoadSeq;
+            const uiRes = await probeLiveUiThread(mainContextId, attachSameDocUrl || liveUrl);
+            if (isStale()) {
+              await rollback();
+              return { ok: false, reason: this.stopped ? 'stopped' : 'stale-attach', targetId };
+            }
+            if (attachLoadPaused || attachLoadSeq !== seqBeforeProbe) {
+              continue;
+            }
+            if (!uiRes.ok && sawAttachLoadPause) {
+              await rollback();
+              return { ok: false, reason: 'stale-attach', targetId };
+            }
+            if (uiRes.uiThread) capturedUiThread = uiRes.uiThread;
+            needUiProbe = false;
+          }
+          if (!attachLoadPaused) break;
+        }
         if (isStale()) {
           await rollback();
           return { ok: false, reason: this.stopped ? 'stopped' : 'stale-attach', targetId };
         }
+        if (attachSameDocUrl) liveUrl = attachSameDocUrl;
         if (guardActivePort != null && this.activePort != null && this.activePort !== guardActivePort) {
           await rollback();
           return { ok: false, reason: 'port-switched', targetId };
@@ -1345,9 +1716,19 @@ class CdpInjector extends EventEmitter {
           title: liveTitle,
           url: liveUrl,
           mainFrameId,
+          mainLoaderId,
           mainContextId,
+          docToken,
+          trackDocToken,
+          requiresMounted: Boolean(this.injectScript),
           verified: true,
           navigating: false,
+          loadingPaused: false,
+          loadingPausedSince: 0,
+          loadingEventSeq: 0,
+          loadingVerifyInFlight: 0,
+          loadingPauseTimer: null,
+          pendingSnapshotResume: null,
           invalidated: false,
           gen,
           lastActiveAt: Date.now(),
@@ -1367,6 +1748,10 @@ class CdpInjector extends EventEmitter {
         this._clearTargetBackoff(targetId);
 
         session.on('close', () => {
+          this._clearEntryTimers(entry);
+          entry.loadingPaused = false;
+          entry.loadingPausedSince = 0;
+          entry.pendingSnapshotResume = null;
           const cur = this.sessions.get(targetId);
           if (cur && cur.session === session) this.sessions.delete(targetId);
           this.emit('target-closed', { targetId, attachedCount: this.attachedCount });
@@ -1376,22 +1761,9 @@ class CdpInjector extends EventEmitter {
           }
         });
 
-        // Sync real current UI thread BEFORE pushing the initial snapshot (preserving early setUiThread or probing live DOM)
         if (capturedUiThread) {
           this.setTargetUiThread(targetId, capturedUiThread, { releaseLock: false });
-        } else {
-          try {
-            const uiProbe = await session.send('Runtime.evaluate', this._evalParams(
-              this._buildDomUiThreadProbeExpr(),
-              mainContextId,
-              { returnByValue: true, silent: true }
-            ), 1200);
-            if (uiProbe?.result?.value && typeof uiProbe.result.value === 'object' && this._isEntryPushable(entry)) {
-              this.setTargetUiThread(targetId, uiProbe.result.value, { releaseLock: false });
-            }
-          } catch {}
         }
-
         if (capturedSideThread) this.setTargetSideThread(targetId, capturedSideThread);
         if (!this._isEntryPushable(entry) || this.sessions.get(targetId)?.session !== session) {
           await rollback();
@@ -1413,6 +1785,8 @@ class CdpInjector extends EventEmitter {
         this._recordTargetFail(targetId);
         return { ok: false, reason: 'init-failed', targetId, detail: String(err?.message || err).slice(0, 140) };
       } finally {
+        record.cancelWait = null;
+        wakeAttachWait();
         if (this.pendingAttaches.get(targetId)?.promise === record.promise) {
           this.pendingAttaches.delete(targetId);
         }
@@ -1482,7 +1856,7 @@ class CdpInjector extends EventEmitter {
       if (this.activePort !== null && this.activePort !== targetPort) break;
       const targetId = String(page.id || page.webSocketDebuggerUrl);
       const existing = this.sessions.get(targetId);
-      if (existing && this._isEntryPushable(existing)) continue;
+      if (existing && this._isEntryAlive(existing)) continue;
       if (this._isTargetInBackoff(targetId)) continue;
       try {
         const r = await this.attachTarget(page, targetPort, { expectedGen: gen, guardActivePort: targetPort });
@@ -1504,12 +1878,33 @@ class CdpInjector extends EventEmitter {
     return this.sessions.get(targetId)?.lockedThreadId || null;
   }
 
+  getTargetVisibleContext(targetId) {
+    const ctx = this.getTargetQueryContext(targetId);
+    if (!ctx?.lockedThreadId) return ctx;
+    return {
+      isolated:true, lockedThreadId:null, threadId:ctx.uiThreadId, title:ctx.uiTitle,
+      isNewChat:ctx.uiIsNewChat || !ctx.uiThreadId, project:ctx.project, sideThreadId:ctx.sideThreadId
+    };
+  }
+
   getTargetQueryContext(targetId) {
     const entry = targetId ? this.sessions.get(targetId) : null;
     if (!entry) return null;
     const sideThreadId = entry.sideThreadId || null;
     if (entry.lockedThreadId) {
-      return { threadId: entry.lockedThreadId, lockedThreadId: entry.lockedThreadId, sideThreadId, isNewChat: false, title: '', isolated: true };
+      const ui = entry.uiThread || null;
+      return {
+        threadId: entry.lockedThreadId,
+        lockedThreadId: entry.lockedThreadId,
+        uiThreadId: ui?.threadId || null,
+        uiIsNewChat: Boolean(ui?.isNewChat),
+        uiTitle: ui?.title || '',
+        ...(ui?.project ? { project:ui.project } : {}),
+        sideThreadId,
+        isNewChat: false,
+        title: '',
+        isolated: true
+      };
     }
     if (entry.uiThread) {
       return {
@@ -1518,6 +1913,7 @@ class CdpInjector extends EventEmitter {
         sideThreadId,
         isNewChat: Boolean(entry.uiThread.isNewChat),
         title: entry.uiThread.title || '',
+        ...(entry.uiThread.project ? { project:entry.uiThread.project } : {}),
         isolated: true
       };
     }
@@ -1547,6 +1943,7 @@ class CdpInjector extends EventEmitter {
       if (entry.lastHeavy) {
         entry.lastHeavy.tools = '';
         entry.lastHeavy.subagents = '';
+        entry.lastHeavy.uiContext = '';
         if (entry.drawerOpen) entry.lastHeavy.requests = '';
       }
     }
@@ -1556,14 +1953,11 @@ class CdpInjector extends EventEmitter {
   setTargetUiThread(targetId, info, { releaseLock = true } = {}) {
     const entry = this.sessions.get(targetId);
     if (!entry) return false;
-    const tid = (info && typeof info.threadId === 'string' && /^[0-9a-f-]{16,}$/i.test(info.threadId)) ? info.threadId : null;
-    const isNewChat = Boolean(info?.isNewChat && !tid);
-    const title = typeof info?.title === 'string' ? info.title.trim().slice(0, 80) : '';
-    const next = (tid || isNewChat) ? { threadId: tid, isNewChat, title } : null;
+    const next = this._normalizeUiThreadInfo(info);
     const hadLock = Boolean(entry.lockedThreadId);
     if (releaseLock) entry.lockedThreadId = null;
-    const prevSig = entry.uiThread ? `${entry.uiThread.threadId || ''}|${entry.uiThread.isNewChat ? '1' : '0'}` : '';
-    const nextSig = next ? `${next.threadId || ''}|${next.isNewChat ? '1' : '0'}` : '';
+    const prevSig = this._uiThreadSig(entry.uiThread);
+    const nextSig = this._uiThreadSig(next);
     entry.uiThread = next;
     const changed = prevSig !== nextSig || (releaseLock && hadLock);
     if (changed) {
@@ -1571,6 +1965,7 @@ class CdpInjector extends EventEmitter {
       if (entry.lastHeavy) {
         entry.lastHeavy.tools = '';
         entry.lastHeavy.subagents = '';
+        entry.lastHeavy.uiContext = '';
         if (entry.drawerOpen) entry.lastHeavy.requests = '';
       }
     }
@@ -1593,10 +1988,14 @@ class CdpInjector extends EventEmitter {
   buildTargetSnapshot(entry, snapshot, forceFull = false) {
     const now = Date.now();
     const recordFull = () => {
-      for (const k of ['trend', 'requests', 'sessionsList', 'tools', 'subagents']) {
+      for (const k of ['trend', 'requests', 'sessionsList', 'tools', 'subagents', 'uiContext']) {
         entry.lastHeavy[k] = JSON.stringify(snapshot[k] ?? null);
         entry.lastHeavyAt[k] = now;
       }
+      entry.lastLiteSessions = null;
+      entry.lastUpdatedMap = (snapshot.sessionUpdatedAt && typeof snapshot.sessionUpdatedAt === 'object')
+        ? { ...snapshot.sessionUpdatedAt }
+        : {};
       entry.hydrated = true;
       return snapshot;
     };
@@ -1631,24 +2030,45 @@ class CdpInjector extends EventEmitter {
     }
 
     const sessRaw = JSON.stringify(snapshot.sessionsList ?? null);
-    if (sessRaw === entry.lastHeavy.sessionsList) {
-      delete out.sessionsList;
-    } else if (!entry.drawerOpen && Array.isArray(snapshot.sessionsList)) {
-      out._sessionsLite = true;
-      out.sessionsList = snapshot.sessionsList.map(it => ({
+    if (!entry.drawerOpen && Array.isArray(snapshot.sessionsList)) {
+      const liteList = snapshot.sessionsList.map(it => ({
         threadId: it.threadId,
         title: it.title,
+        grillTitle: it.grillTitle || null,
         folderName: it.folderName,
         status: it.status,
+        ownStatus: it.ownStatus || it.status,
         activePhase: it.activePhase,
+        activeToolName: it.activeToolName || '',
+        activeToolLabel: it.activeToolLabel || '',
         waitingForInput: Boolean(it.waitingForInput),
         activeSubagentCount: it.activeSubagentCount || 0,
+        turnStartedAt: it.turnStartedAt ?? null,
+        activeTurnStartedAt: it.activeTurnStartedAt ?? null,
         completedAt: it.completedAt || 0,
+        stoppedAt: it.stoppedAt || 0,
+        failedAt: it.failedAt || 0,
+        statusUpdatedAt: it.statusUpdatedAt || 0,
+        lastExecEventAt: it.lastExecEventAt || 0,
+        hasError: Boolean(it.hasError),
+        isStopped: Boolean(it.isStopped),
+        failureDetail: it.failureDetail ? { ...it.failureDetail } : null,
         updatedAt: it.updatedAt || 0
       }));
+      const liteRaw = JSON.stringify(liteList);
+      if (entry.lastLiteSessions == null ? (sessRaw === entry.lastHeavy.sessionsList) : (liteRaw === entry.lastLiteSessions)) {
+        delete out.sessionsList;
+      } else {
+        out._sessionsLite = true;
+        out.sessionsList = liteList;
+        entry.lastLiteSessions = liteRaw;
+      }
+    } else if (sessRaw === entry.lastHeavy.sessionsList && entry.lastLiteSessions == null) {
+      delete out.sessionsList;
     } else {
       entry.lastHeavy.sessionsList = sessRaw;
       entry.lastHeavyAt.sessionsList = now;
+      entry.lastLiteSessions = null;
     }
     const subRaw = JSON.stringify(snapshot.subagents ?? null);
     if (subRaw === entry.lastHeavy.subagents) {
@@ -1656,6 +2076,31 @@ class CdpInjector extends EventEmitter {
     } else {
       entry.lastHeavy.subagents = subRaw;
       entry.lastHeavyAt.subagents = now;
+    }
+    const uiCtxRaw = JSON.stringify(snapshot.uiContext ?? null);
+    if (uiCtxRaw === entry.lastHeavy.uiContext) {
+      delete out.uiContext;
+    } else {
+      entry.lastHeavy.uiContext = uiCtxRaw;
+      entry.lastHeavyAt.uiContext = now;
+      if (snapshot.uiContext === undefined) out.uiContext = null;
+    }
+    const curUpd = (snapshot.sessionUpdatedAt && typeof snapshot.sessionUpdatedAt === 'object') ? snapshot.sessionUpdatedAt : {};
+    const prevUpd = entry.lastUpdatedMap || {};
+    const updDiff = {};
+    let updChanged = false;
+    for (const [k, v] of Object.entries(curUpd)) {
+      if (prevUpd[k] !== v) { updDiff[k] = v; updChanged = true; }
+    }
+    for (const k of Object.keys(prevUpd)) {
+      if (!Object.hasOwn(curUpd, k)) { updDiff[k] = null; updChanged = true; }
+    }
+    if (updChanged) {
+      out.sessionUpdatedAt = updDiff;
+      out._updatedAtDelta = true;
+      entry.lastUpdatedMap = { ...curUpd };
+    } else {
+      delete out.sessionUpdatedAt;
     }
     return out;
   }
@@ -1685,13 +2130,22 @@ class CdpInjector extends EventEmitter {
       if (this.attachedCount === 0) return;
       const cache = new Map();
       for (const [tid, entry] of this.sessions.entries()) {
-        if (!this._isEntryPushable(entry)) continue;
+        if (!this._isEntryPushable(entry)) {
+          if (entry && entry.loadingPaused && !entry.invalidated) {
+            entry.pendingSnapshotResume = {
+              isBuilder,
+              builder: isBuilder ? snapshotOrBuilder : null,
+              force: Boolean(force || entry.pendingSnapshotResume?.force)
+            };
+          }
+          continue;
+        }
         let snap;
         if (isBuilder) {
           const baseKey = entry.lockedThreadId
             ? `lock:${entry.lockedThreadId}`
             : (entry.uiThread ? `ui:${entry.uiThread.threadId || ''}|${entry.uiThread.isNewChat ? '1' : '0'}` : '__default__');
-          const uiKey = `${baseKey}|side:${entry.sideThreadId || ''}`;
+          const uiKey = JSON.stringify([baseKey, this._uiThreadSig(entry.uiThread), entry.sideThreadId || '']);
           if (cache.has(uiKey)) {
             snap = cache.get(uiKey);
           } else {
@@ -1711,16 +2165,9 @@ class CdpInjector extends EventEmitter {
 
   pushEventTo(targetId, eventObj) {
     if (!eventObj) return false;
-    let entry = null;
-    let targetSession = null;
-    if (targetId) {
-      entry = this.sessions.get(targetId) || null;
-      if (!this._isEntryPushable(entry)) return false;
-      targetSession = entry.session;
-    } else {
-      targetSession = this.session;
-      if (!targetSession || targetSession.closed) return false;
-    }
+    const entry = targetId ? (this.sessions.get(targetId) || null) : this._getPrimaryEntry();
+    if (!this._isEntryPushable(entry)) return false;
+    const targetSession = entry.session;
     const payload = JSON.stringify(eventObj);
     void targetSession.send('Runtime.evaluate', this._evalParams(
       `window.__codexPulseEvent&&window.__codexPulseEvent(${payload});`,
@@ -1731,10 +2178,10 @@ class CdpInjector extends EventEmitter {
   }
 
   async dispatchShortcutTo(targetId, action, reqId = '') {
-    // A vanished sender must never direct a shortcut into a different window.
-    const entry = targetId ? this.sessions.get(targetId) : null;
-    if (targetId && !this._isEntryPushable(entry)) return false;
-    const targetSession = targetId ? entry.session : this.session;
+    // A vanished or paused primary target must never direct a shortcut into a different window.
+    const entry = targetId ? this.sessions.get(targetId) : this._getPrimaryEntry();
+    if (!this._isEntryPushable(entry)) return false;
+    const targetSession = entry.session;
     if (!targetSession || targetSession.closed) return false;
     const isMac = process.platform === 'darwin';
     if (action === 'openSideChat') {
@@ -1753,7 +2200,8 @@ class CdpInjector extends EventEmitter {
     }
     if (action === 'paste') {
       const modifiers = isMac ? 4 : 2;
-      const current = () => !targetSession.closed && (!targetId || (this.sessions.get(targetId)?.session === targetSession && this._isEntryPushable(this.sessions.get(targetId))));
+      const resolvedId = targetId || entry.id;
+      const current = () => !targetSession.closed && this.sessions.get(resolvedId)?.session === targetSession && this._isEntryPushable(this.sessions.get(resolvedId));
       let status = 'not-dispatched';
       try {
         if (reqId) {
@@ -1789,7 +2237,7 @@ class CdpInjector extends EventEmitter {
       } catch {
         return false;
       } finally {
-        if (reqId && current()) this.pushEventTo(targetId, { type: 'shortcutResult', action, reqId, status });
+        if (reqId && current()) this.pushEventTo(resolvedId, { type: 'shortcutResult', action, reqId, status });
       }
     }
     return false;
@@ -1830,16 +2278,9 @@ class CdpInjector extends EventEmitter {
   }
 
   evalSafe(expression, { targetId = null } = {}) {
-    let entry = null;
-    let targetSession = null;
-    if (targetId) {
-      entry = this.sessions.get(targetId);
-      if (!this._isEntryPushable(entry)) return Promise.resolve(false);
-      targetSession = entry.session;
-    } else {
-      targetSession = this.session;
-      if (!targetSession || targetSession.closed) return Promise.resolve(false);
-    }
+    const entry = targetId ? this.sessions.get(targetId) : this._getPrimaryEntry();
+    if (!this._isEntryPushable(entry)) return Promise.resolve(false);
+    const targetSession = entry.session;
     return targetSession.send('Runtime.evaluate', this._evalParams(expression, entry, { silent: true })).then(() => true).catch(() => false);
   }
 
@@ -1847,9 +2288,13 @@ class CdpInjector extends EventEmitter {
     const entry = this.sessions.get(targetId);
     if (!entry) return false;
     if (expectedSession && entry.session !== expectedSession) return false;
+    this._clearEntryTimers(entry);
     this.sessions.delete(targetId);
     entry.verified = false;
     entry.navigating = true;
+    entry.loadingPaused = false;
+    entry.loadingPausedSince = 0;
+    entry.pendingSnapshotResume = null;
     entry.invalidated = true;
     if (entry.session && !entry.session.closed) {
       await this._teardownSessionSafe(entry.session, entry.mainContextId, timeoutMs);
@@ -1869,6 +2314,7 @@ class CdpInjector extends EventEmitter {
     const tasks = [
       ...targets.map(tid => this.teardownTarget(tid, { timeoutMs: perTargetTimeoutMs })),
       ...pendingList.map(async rec => {
+        rec.cancelWait?.();
         if (!rec.session || rec.session.closed) return false;
         if (rec.injected) {
           await this._teardownSessionSafe(rec.session, rec.mainContextId, perTargetTimeoutMs);
@@ -1899,11 +2345,16 @@ class CdpInjector extends EventEmitter {
     this.activePort = null;
     await Promise.allSettled([
       ...prevEntries.map(entry => {
+        this._clearEntryTimers(entry);
         entry.invalidated = true;
         entry.verified = false;
+        entry.loadingPaused = false;
+        entry.loadingPausedSince = 0;
+        entry.pendingSnapshotResume = null;
         return this._teardownSessionSafe(entry.session, entry.mainContextId, 500);
       }),
       ...pendingList.map(rec => {
+        rec.cancelWait?.();
         if (!rec.session || rec.session.closed) return Promise.resolve();
         if (rec.injected) return this._teardownSessionSafe(rec.session, rec.mainContextId, 500);
         try { rec.session.close(); } catch {}
@@ -1927,13 +2378,18 @@ class CdpInjector extends EventEmitter {
     this.sessions.clear();
     this.activePort = null;
     for (const entry of prevEntries) {
+      this._clearEntryTimers(entry);
       entry.invalidated = true;
       entry.verified = false;
+      entry.loadingPaused = false;
+      entry.loadingPausedSince = 0;
+      entry.pendingSnapshotResume = null;
       if (entry.session && !entry.session.closed) {
         void this._teardownSessionSafe(entry.session, entry.mainContextId, perTargetTimeoutMs);
       }
     }
     for (const rec of pendingList) {
+      rec.cancelWait?.();
       if (!rec.session || rec.session.closed) continue;
       if (rec.injected) {
         void this._teardownSessionSafe(rec.session, rec.mainContextId, perTargetTimeoutMs);

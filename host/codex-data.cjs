@@ -15,8 +15,9 @@ const zlib = require('node:zlib');
 const gzipAsync = promisify(zlib.gzip);
 
 const UUID_RE = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
+const ROLLOUT_FILENAME_UUID_RE = /(?:^|[-_.])([a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12})(?:$|[-_.])/i;
 const TOKEN_FIELDS = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'];
-const SESSION_CACHE_VERSION = 2;
+const SESSION_CACHE_VERSION = 7;
 
 function defaultSessionCachePath() {
   const base = process.env.LOCALAPPDATA || process.env.XDG_CACHE_HOME || os.tmpdir();
@@ -712,6 +713,533 @@ function toolLabel(name, kind, payload) {
     : /confirm/.test(name) ? '请求确认' : '调用其他工具');
 }
 
+const VALID_EXEC_KINDS = new Set(['none', 'running', 'waiting', 'completed', 'stopped', 'error']);
+const SAME_TS_EXEC_RANK = { completed: 5, error: 4, stopped: 3, waiting: 2, running: 1, none: 0 };
+const DISPLAY_STATUS_PRIO = { waiting: 5, running: 4, error: 3, completed: 2, stopped: 1, idle: 0 };
+const STOP_REASON_RE = /^(?:interrupted|turn[_\s-]?interrupted|task[_\s-]?interrupted|user[_\s-]?cancell?ed|cancell?ed|cancell?ation|user[_\s-]?stopped|stopped|manual[_\s-]?stop|aborted|turn[_\s-]?aborted|task[_\s-]?aborted|user[_\s-]?aborted|user[_\s-]?interrupted|replaced|superseded|review[_\s-]?ended|shutdown|client[_\s-]?closed)$/i;
+const STOP_ONLY_TEXT_RE = /^(?:interrupted|turn[_\s-]?interrupted|task[_\s-]?interrupted|user[_\s-]?cancell?ed|cancell?ed|cancell?ation|user[_\s-]?stopped|stopped|manual[_\s-]?stop|aborted|turn[_\s-]?aborted|task[_\s-]?aborted|user[_\s-]?aborted|user[_\s-]?interrupted|replaced|superseded|review[_\s-]?ended|shutdown|client[_\s-]?closed|none|null|false|ok|已停止|已中断|用户取消|手动停止|手动中断)$/i;
+const ERROR_REASON_RE = /^(?:error|failed|failure|timeout|timed_?out|turn_failed|task_failed|fatal|crash|crashed|panic|oom|api_error|stream_error|network_error|server_error|internal_error|rate_limit(?:ed)?|rate_limit_exceeded|usage_limit(?:_exceeded)?|quota_exceeded|context_length_exceeded|context_window_exceeded|auth_error|unauthorized|permission_denied|forbidden|transport_error|model_error|upstream_error|bad_request|invalid_request|sandbox_error|disconnected)$/i;
+const ERROR_REASON_SUFFIX_RE = /(?:^|[_-])(?:error|failed|failure|timeout|timed_out|crash|panic|exceeded|denied|refused|reset)$/i;
+const SENSITIVE_TEXT_RE = /(?:(?:^|[\s"'=:])(?:sk-[a-zA-Z0-9_-]{8,}|gh[pousr]_[a-zA-Z0-9]{8,}|AKIA[0-9A-Z]{8,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[0-9A-Za-z-]{8,}|eyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,})|bearer\s+\S+|https?:\/\/|[a-zA-Z]:\\|\\\\[^\s\\]+\\|\/(?:Users|home|var|etc|tmp|opt|usr|root|Windows|Program Files)\/|\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[:=])/i;
+const ALLOWED_STEP_ACTIONS = new Set([
+  '运行测试', '检查代码', '读取文件', '查看目录', '搜索代码', '更新计划',
+  '查看子任务', '暂停子任务', '查看可用模型', '查看时间', '查看可用资源',
+  '读取资源', '运行 JavaScript', '生成图片', '调用扩展', '定时等待',
+  '向你提问', '发送进度提醒', '等待执行结果', '协调子任务', '搜索网页',
+  '新增文件', '删除文件', '修改文件', '查看图片', '查阅网页', '构建项目',
+  '检查代码差异', '查看工作区状态', '查看提交记录', '检查运行进程',
+  '校验文件', '检查脚本语法', '运行 Python 脚本', '运行 Node.js 脚本',
+  '执行脚本', '执行终端命令', '请求确认', '调用其他工具',
+  '模型请求', '流式生成', '沙箱执行', '审批确认', '工具调用'
+]);
+const ALLOWED_CANONICAL_REASONS = new Set([
+  '执行超时',
+  '上下文超出长度上限',
+  '触发频率或额度限制',
+  '鉴权失败或权限不足',
+  '沙箱执行受限',
+  '服务端响应异常',
+  '网络或流式连接中断',
+  '请求参数无效',
+  '模型服务不可用',
+  '运行进程异常退出'
+]);
+const ALLOWED_HTTP_REASON_RE = /^(?:服务端响应异常|网络连接中断|请求异常) \(HTTP [45]\d{2}\)$/;
+const SPAWN_AGENT_TOOL_RE = /^(?:spawn_agent|spawn_subagent|create_agent)$/i;
+const FOLLOWUP_DISPATCH_TOOL_RE = /^(?:followup_task|assign_task|dispatch_task|delegate_task|reassign_task)$/i;
+const COORD_AGENT_TOOL_RE = /^(?:send_message|send_input|message_agent|resume_agent)$/i;
+const AGENT_PATH_TARGET_RE = /^\/root\/[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/;
+const MAX_SUBAGENT_TASKS = 48;
+const MAX_PENDING_AGENT_CALLS = 32;
+const MAX_COMPACT_MARKERS = 48;
+const MAX_COMPACT_TS_PER_TURN = 16;
+const MAX_PENDING_COMPACTED_TS = 8;
+const TASK_GOAL_MAX_LEN = 32;
+const TASK_GOAL_FIELDS = ['task_summary', 'goal', 'objective', 'task', 'summary', 'prompt', 'message', 'instructions', 'description', 'input'];
+const EXPLICIT_GOAL_ONLY_FIELDS = ['task_summary', 'goal', 'objective', 'task', 'summary'];
+const AGENT_TARGET_FIELDS = ['agent_id', 'agentId', 'thread_id', 'threadId', 'subagent_id', 'subagentId', 'target', 'recipient', 'id'];
+
+function sanitizeAgentCallId(raw) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s || s.length > 96 || !/^[a-zA-Z0-9_.:-]+$/.test(s)) return '';
+  if (/^(?:sk-|gh[pousr]_|AKIA|AIza|xox[baprs]-|eyJ)/i.test(s)) return '';
+  return s;
+}
+
+function isNewerTaskOrder(candTs, candSeq, prevTs, prevSeq) {
+  if (candTs > 0 && prevTs > 0 && candTs !== prevTs) return candTs > prevTs;
+  return candSeq >= prevSeq;
+}
+
+function parseStructuredToolObj(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 32768 || trimmed[0] !== '{') return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeAgentTargetKey(raw, allowPath = false) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s || s.length > 96) return '';
+  if (UUID_RE.test(s)) return s;
+  if (allowPath && AGENT_PATH_TARGET_RE.test(s)) return `path:${s}`;
+  return '';
+}
+
+function extractExplicitAgentTarget(raw, { allowPath = false, depth = 0 } = {}) {
+  if (depth > 2 || !raw) return '';
+  const obj = parseStructuredToolObj(raw);
+  if (!obj) return '';
+  for (const k of AGENT_TARGET_FIELDS) {
+    const hit = normalizeAgentTargetKey(obj[k], allowPath);
+    if (hit) return hit;
+  }
+  for (const nest of ['response', 'result', 'data', 'output']) {
+    if (obj[nest] != null) {
+      const hit = extractExplicitAgentTarget(obj[nest], { allowPath, depth: depth + 1 });
+      if (hit) return hit;
+    }
+  }
+  return '';
+}
+
+function sanitizeTaskGoal(raw) {
+  if (typeof raw !== 'string') return '';
+  const lines = raw.slice(0, 2048).split(/\r?\n/);
+  for (const rawLine of lines) {
+    let s = rawLine.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!s || /^```/.test(s) || /^<[^>]+>$/.test(s)) continue;
+    s = s.replace(/^(?:[#>*•·]+\s*|\d+[.)、]\s*|-\s+|\*\s+)+/, '').trim();
+    s = s.replace(/^(?:task|goal|objective|summary|prompt|instructions|任务|目标|说明)\s*[:：-]\s*/i, '').trim();
+    s = s.replace(/`+/g, '').replace(/\s+/g, ' ').trim();
+    if (!s) continue;
+    if (SENSITIVE_TEXT_RE.test(s)) return '';
+    if (/\b[a-f0-9]{20,}\b/i.test(s) || /[\w.+-]+@[\w-]+\.[\w.-]+/.test(s)) return '';
+    if (/(?:[a-zA-Z]:\\|\\\\[^\s\\]+\\|\/(?:Users|home|var|etc|tmp|opt|usr|root|Windows|Program Files)\/)/i.test(s)) return '';
+    if (s.length > TASK_GOAL_MAX_LEN) s = `${s.slice(0, TASK_GOAL_MAX_LEN - 1).trimEnd()}…`;
+    return s;
+  }
+  return '';
+}
+
+function extractExplicitTaskGoalFromArgs(args, explicitOnly = false) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return '';
+  const fields = explicitOnly ? EXPLICIT_GOAL_ONLY_FIELDS : TASK_GOAL_FIELDS;
+  for (const k of fields) {
+    if (typeof args[k] === 'string' && args[k].trim()) {
+      return sanitizeTaskGoal(args[k]);
+    }
+  }
+  return '';
+}
+
+function sanitizeTurnId(raw) {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return String(raw);
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s || s.length > 64) return '';
+  if (!/^[a-zA-Z0-9_.:-]+$/.test(s)) return '';
+  if (/^(?:sk-|gh[pousr]_|AKIA|AIza|xox[baprs]-|eyJ)/i.test(s)) return '';
+  return s;
+}
+
+function sanitizePlanStep(raw) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.replace(/[\r\n\t\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s || SENSITIVE_TEXT_RE.test(s) || /(?:[a-zA-Z]:[\\/]|\/(?:Users|home)\/|\bhttps?:\/\/|\S+@\S+|\b[a-f0-9]{24,}\b)/i.test(s)) return '';
+  return s.length > 96 ? s.slice(0, 95) + '…' : s;
+}
+
+function parsePlanItems(rawPlan) {
+  if (!Array.isArray(rawPlan)) return null;
+  const out = [];
+  for (const it of rawPlan) {
+    if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+    const label = sanitizePlanStep(it.step ?? it.label ?? '');
+    if (!label) continue;
+    const st = String(it.status || '').toLowerCase();
+    const status = (st === 'completed' || st === 'done') ? 'done'
+      : (st === 'in_progress' || st === 'active') ? 'active'
+      : (st === 'error' || st === 'failed') ? 'error'
+      : (st === 'stopped' || st === 'aborted') ? 'stopped'
+      : 'pending';
+    out.push({ label, name: 'plan', kind: 'Plan', status, durationMs: null });
+    if (out.length >= 24) break;
+  }
+  return out.length ? out : null;
+}
+
+function sanitizeStepLabel(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.replace(/[\r\n\t\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!trimmed || trimmed.length > 64) return '';
+  if (/[\\/]/.test(trimmed) || /[a-zA-Z]:/.test(trimmed) || SENSITIVE_TEXT_RE.test(trimmed)) return '';
+  if (/\b[a-f0-9]{20,}\b/i.test(trimmed)) return '';
+  const hasSep = trimmed.includes(' · ');
+  const actionPart = hasSep ? trimmed.split(' · ', 1)[0].trim() : trimmed;
+  if (ALLOWED_STEP_ACTIONS.has(actionPart)) {
+    if (!hasSep) return actionPart;
+    const filePart = trimmed.slice(trimmed.indexOf(' · ') + 3).trim();
+    if (/^[\w\u4e00-\u9fff][\w.\u4e00-\u9fff-]{0,36}\.(?:[cm]?[jt]sx?|py|ps1|sh|css|html|md|rs|go|java|cpp|cs|vue|svelte|json|toml|ya?ml)$/i.test(filePart)
+      && !/secret|password|passwd|credential|token|private|auth|api.?key|session|^[\da-f-]{20}/i.test(filePart)) {
+      const combined = `${actionPart} · ${filePart}`;
+      return combined.length <= 48 ? combined : actionPart;
+    }
+    return actionPart;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9_.-]{0,47}$/.test(trimmed)) {
+    const described = describeToolStep(trimmed, {});
+    if (described) return sanitizeStepLabel(described);
+    const low = trimmed.toLowerCase();
+    if (/^(?:model|llm|inference|api|request|response)$/.test(low)) return '模型请求';
+    if (/^(?:stream|streaming|generating|generation)$/.test(low)) return '流式生成';
+    if (/^(?:sandbox|sandbox_exec)$/.test(low)) return '沙箱执行';
+    if (/^(?:approval|confirm|confirmation)$/.test(low)) return '审批确认';
+    if (/^(?:tool|tool_call|function_call)$/.test(low)) return '工具调用';
+    if (/^(?:patch|edit|write|file_change|apply_patch)$/.test(low)) return '修改文件';
+    if (/^(?:shell|command|command_execution|exec|exec_command)$/.test(low)) return '执行终端命令';
+    if (/^(?:mcp|extension)$/.test(low)) return '调用扩展';
+  }
+  return '';
+}
+
+function isSafeErrorCodeSlug(cand) {
+  if (typeof cand !== 'string') return false;
+  const s = cand.trim();
+  if (!s || s.length < 2 || s.length > 48) return false;
+  if (/^(?:error|failed|failure|turn_failed|task_failed|other|unknown)$/i.test(s)) return false;
+  if (STOP_ONLY_TEXT_RE.test(s)) return false;
+  if (!/^[a-zA-Z][a-zA-Z0-9_.:-]{1,47}$/.test(s)) return false;
+  if (/(?:secret|token|password|passwd|apikey|api_key|bearer|cookie|session|sk-|gh[pousr]_|akia|aiza|eyj)/i.test(s)) return false;
+  if (/^[a-f0-9]{16,}$/i.test(s)) return false;
+  return true;
+}
+
+function isAllowedFailureReason(raw) {
+  if (raw === '') return true;
+  if (typeof raw !== 'string' || raw.length > 72) return false;
+  if (SENSITIVE_TEXT_RE.test(raw)) return false;
+  if (ALLOWED_CANONICAL_REASONS.has(raw)) return true;
+  if (ALLOWED_HTTP_REASON_RE.test(raw)) return true;
+  return isSafeErrorCodeSlug(raw);
+}
+
+function extractReasonToken(raw) {
+  if (typeof raw === 'string') return raw.trim();
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const cand = raw.type ?? raw.code ?? raw.reason ?? '';
+    if (typeof cand === 'string') return cand.trim();
+  }
+  return '';
+}
+
+function isConcreteErrorValue(val, depth = 0) {
+  if (val == null || val === false || val === '' || depth > 3) return false;
+  if (typeof val === 'number') return Number.isInteger(val) && val >= 400 && val <= 599;
+  if (typeof val === 'string') {
+    const s = val.trim();
+    return Boolean(s && !STOP_ONLY_TEXT_RE.test(s));
+  }
+  if (typeof val === 'object' && !Array.isArray(val)) {
+    return Object.values(val).some(v => isConcreteErrorValue(v, depth + 1));
+  }
+  return false;
+}
+
+function isConcreteCodexErrorInfo(raw) {
+  if (isConcreteErrorValue(raw)) return true;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return Object.keys(raw).some(k => {
+      const s = String(k || '').trim();
+      return Boolean(
+        s
+        && !STOP_ONLY_TEXT_RE.test(s)
+        && !/^(?:message|code|type|reason|status|status_code|http_status_code|error|codex_error_info)$/i.test(s)
+      );
+    });
+  }
+  return false;
+}
+
+function hasExplicitErrorPayload(p) {
+  if (!p || typeof p !== 'object') return false;
+  if (isConcreteErrorValue(p.error)) return true;
+  const errObj = (p.error && typeof p.error === 'object' && !Array.isArray(p.error)) ? p.error : null;
+  if (isConcreteCodexErrorInfo(p.codex_error_info)) return true;
+  if (errObj && isConcreteCodexErrorInfo(errObj.codex_error_info)) return true;
+  if (isConcreteErrorValue(p.error_code)) return true;
+  if (isConcreteErrorValue(p.error_message)) return true;
+  if (isConcreteErrorValue(p.failure_reason)) return true;
+  return false;
+}
+
+function classifyExecAbortOrError(p) {
+  if (!p || typeof p !== 'object') return 'ignore';
+  const type = typeof p.type === 'string' ? p.type : '';
+  if (type === 'task_complete') {
+    return hasExplicitErrorPayload(p) ? 'error' : 'ignore';
+  }
+  if (type === 'turn_failed' || type === 'task_failed') return 'error';
+  if (type === 'error') {
+    if (p.will_retry === true || p.recoverable === true || p.fatal === false) return 'ignore';
+    return 'error';
+  }
+  if (type === 'stream_error') {
+    return p.will_retry === false ? 'error' : 'ignore';
+  }
+  if (type === 'turn_aborted') {
+    if (hasExplicitErrorPayload(p)) return 'error';
+    const reason = extractReasonToken(p.reason);
+    if (reason && !STOP_REASON_RE.test(reason) && (ERROR_REASON_RE.test(reason) || ERROR_REASON_SUFFIX_RE.test(reason))) {
+      return 'error';
+    }
+    return 'stopped';
+  }
+  return 'ignore';
+}
+
+function sanitizeFailureReason(p) {
+  if (!p || typeof p !== 'object') return '';
+  let codexErrKey = '';
+  let codexHttpStatus = null;
+  const errObj = (p.error && typeof p.error === 'object' && !Array.isArray(p.error)) ? p.error : null;
+  const rawCodexErrInfo = p.codex_error_info ?? errObj?.codex_error_info;
+  if (typeof rawCodexErrInfo === 'string') {
+    codexErrKey = rawCodexErrInfo.trim();
+  } else if (rawCodexErrInfo && typeof rawCodexErrInfo === 'object' && !Array.isArray(rawCodexErrInfo)) {
+    const keys = Object.keys(rawCodexErrInfo);
+    if (keys.length) {
+      codexErrKey = String(keys[0] || '').trim();
+      const nested = rawCodexErrInfo[codexErrKey];
+      if (nested && typeof nested === 'object') {
+        const hs = Number(nested.http_status_code ?? nested.status_code ?? nested.status);
+        if (Number.isInteger(hs) && hs >= 400 && hs <= 599) codexHttpStatus = hs;
+      }
+    }
+  }
+  const codeRaw = typeof p.code === 'string' ? p.code.trim()
+    : (typeof p.error_code === 'string' ? p.error_code.trim()
+    : (typeof errObj?.code === 'string' ? errObj.code.trim()
+    : (typeof errObj?.type === 'string' ? errObj.type.trim() : '')));
+  const reasonRaw = extractReasonToken(p.reason);
+  const failReasonRaw = typeof p.failure_reason === 'string' ? p.failure_reason.trim() : '';
+  const msgRaw = typeof p.error_message === 'string' ? p.error_message.trim()
+    : (typeof p.error === 'string' ? p.error.trim()
+    : (typeof errObj?.message === 'string' ? errObj.message.trim()
+    : (typeof p.message === 'string' ? p.message.trim() : '')));
+  const statusCand = Number(
+    p.http_status_code ?? p.status_code ?? p.status
+    ?? errObj?.http_status_code ?? errObj?.status_code ?? errObj?.status
+    ?? codexHttpStatus
+  );
+  let httpStatus = (Number.isInteger(statusCand) && statusCand >= 400 && statusCand <= 599) ? statusCand : null;
+  const probe = [codexErrKey, codeRaw, reasonRaw, failReasonRaw, msgRaw.slice(0, 240)].filter(Boolean).join(' ');
+  if (!httpStatus && probe) {
+    const hm = probe.match(/\b(?:http|status(?:[_\s-]?code)?)\s*[:=]?\s*(4\d{2}|5\d{2})\b/i);
+    if (hm) {
+      const parsed = Number(hm[1]);
+      if (parsed >= 400 && parsed <= 599) httpStatus = parsed;
+    }
+  }
+  if (!probe && !httpStatus) return '';
+
+  if (/(?:timeout|timed[_\s-]?out|etimedout|deadline[_\s-]?exceeded)/i.test(probe)) return '执行超时';
+  if (/context[_\s-]?(?:window|length)[_\s-]?exceeded|maximum context length|too many tokens/i.test(probe)) return '上下文超出长度上限';
+  if (httpStatus === 429 || /(?:rate[_\s-]?limit(?:ed|[_\s-]?exceeded)?|usage[_\s-]?limit(?:[_\s-]?exceeded)?|quota[_\s-]?exceeded|too many requests)/i.test(probe)) return '触发频率或额度限制';
+  if (httpStatus === 401 || httpStatus === 403 || /(?:unauthorized|unauthenticated|auth[_\s-]?error|invalid[_\s-]?api[_\s-]?key|forbidden|permission[_\s-]?denied)/i.test(probe)) return '鉴权失败或权限不足';
+  if (/sandbox(?:[_\s-]?error|[_\s-]?denied)?/i.test(probe)) return '沙箱执行受限';
+  if ((httpStatus >= 500 && httpStatus <= 599) || /(?:internal[_\s-]?server[_\s-]?error|bad[_\s-]?gateway|service[_\s-]?unavailable|gateway[_\s-]?timeout|upstream[_\s-]?error|server[_\s-]?error|overloaded)/i.test(probe)) {
+    return httpStatus ? `服务端响应异常 (HTTP ${httpStatus})` : '服务端响应异常';
+  }
+  if (/(?:network[_\s-]?error|stream[_\s-]?(?:error|disconnected|closed)|response[_\s-]?stream[_\s-]?disconnected|http[_\s-]?connection[_\s-]?failed|connection[_\s-]?(?:failed|refused|reset|closed)|econnrefused|econnreset|enotfound|ehostunreach|socket hang up|transport[_\s-]?error|\bdisconnected\b)/i.test(probe)) {
+    return httpStatus ? `网络连接中断 (HTTP ${httpStatus})` : '网络或流式连接中断';
+  }
+  if (httpStatus === 400 || /(?:bad[_\s-]?request|invalid[_\s-]?request)/i.test(probe)) return '请求参数无效';
+  if (/model[_\s-]?(?:error|not[_\s-]?found|unavailable)/i.test(probe)) return '模型服务不可用';
+  if (/\b(?:oom|out[_\s-]?of[_\s-]?memory|crash(?:ed)?|panic|segfault)\b/i.test(probe)) return '运行进程异常退出';
+
+  const slugCandidates = [codeRaw, codexErrKey, failReasonRaw, reasonRaw];
+  for (const cand of slugCandidates) {
+    if (isSafeErrorCodeSlug(cand)) return cand.trim().slice(0, 48);
+  }
+  if (httpStatus) return `请求异常 (HTTP ${httpStatus})`;
+  return '';
+}
+
+function sanitizeFailureDetailObj(raw) {
+  if (raw == null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const eventAt = raw.eventAt == null ? null : (Number.isFinite(raw.eventAt) && raw.eventAt > 0 ? Math.round(raw.eventAt) : undefined);
+  if (eventAt === undefined) return undefined;
+  if (raw.turnId != null && typeof raw.turnId !== 'string') return undefined;
+  const turnId = raw.turnId ? sanitizeTurnId(raw.turnId) : '';
+  if (raw.turnId && !turnId) return undefined;
+  const turnSeq = raw.turnSeq == null ? null : (Number.isSafeInteger(raw.turnSeq) && raw.turnSeq > 0 ? raw.turnSeq : undefined);
+  if (turnSeq === undefined) return undefined;
+  if (raw.step != null && typeof raw.step !== 'string') return undefined;
+  const step = raw.step ? sanitizeStepLabel(raw.step) : '';
+  if (raw.step && !step) return undefined;
+  if (raw.reason != null && typeof raw.reason !== 'string') return undefined;
+  const rawReason = typeof raw.reason === 'string' ? raw.reason.replace(/[\r\n\t\x00-\x1f]+/g, ' ').trim() : '';
+  if (!isAllowedFailureReason(rawReason)) return undefined;
+  if (raw.eventType != null && typeof raw.eventType !== 'string') return undefined;
+  const eventType = typeof raw.eventType === 'string' ? raw.eventType.trim().slice(0, 24) : '';
+  if (eventType && !/^[a-zA-Z0-9_.-]+$/.test(eventType)) return undefined;
+  return { eventAt, turnId, turnSeq, step, reason: rawReason, eventType };
+}
+
+function isContextCompactionItemType(raw) {
+  if (typeof raw !== 'string') return false;
+  return raw.trim().toLowerCase().replace(/[_-\s]+/g, '') === 'contextcompaction';
+}
+
+function pushUniqueSortedTs(arr, ts, limit = MAX_COMPACT_TS_PER_TURN) {
+  if (!Number.isSafeInteger(ts) || ts <= 0) return;
+  if (arr.includes(ts)) return;
+  arr.push(ts);
+  arr.sort((a, b) => a - b);
+  if (arr.length > limit) arr.length = limit;
+}
+
+function isValidCompactMarkerKey(k) {
+  if (typeof k !== 'string' || !k || k.length > 72) return false;
+  if (k.startsWith('id:')) {
+    const tid = k.slice(3);
+    return Boolean(tid && sanitizeTurnId(tid) === tid);
+  }
+  return /^anon:[1-9]\d{0,9}$/.test(k);
+}
+
+function sanitizeCompactMarkerObj(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const normList = (arr, limit) => {
+    if (arr == null) return [];
+    if (!Array.isArray(arr) || arr.length > limit) return null;
+    const out = [];
+    for (const v of arr) {
+      if (!Number.isSafeInteger(v) || v <= 0) return null;
+      if (!out.includes(v)) out.push(v);
+    }
+    out.sort((a, b) => a - b);
+    return out;
+  };
+  const itemTs = normList(raw.itemTs, MAX_COMPACT_TS_PER_TURN);
+  const nativeTs = normList(raw.nativeTs, MAX_COMPACT_TS_PER_TURN);
+  if (!itemTs || !nativeTs) return null;
+  return { itemTs, nativeTs };
+}
+
+function cloneCompactSignal(sig) {
+  if (!sig || typeof sig !== 'object') return null;
+  return {
+    turnId: typeof sig.turnId === 'string' ? sig.turnId : '',
+    startedAt: Number.isFinite(sig.startedAt) && sig.startedAt > 0 ? Math.round(sig.startedAt) : 0,
+    completedAt: Number.isFinite(sig.completedAt) && sig.completedAt > 0 ? Math.round(sig.completedAt) : 0,
+    failedAt: Number.isFinite(sig.failedAt) && sig.failedAt > 0 ? Math.round(sig.failedAt) : 0,
+    stoppedAt: Number.isFinite(sig.stoppedAt) && sig.stoppedAt > 0 ? Math.round(sig.stoppedAt) : 0,
+    compactAt: Number.isFinite(sig.compactAt) && sig.compactAt > 0 ? Math.round(sig.compactAt) : 0
+  };
+}
+
+function sanitizeTurnRecordObj(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const key = typeof raw.key === 'string' && raw.key.length > 0 && raw.key.length <= 72 ? raw.key : '';
+  if (!key) return null;
+  if (raw.turnId != null && typeof raw.turnId !== 'string') return null;
+  const turnId = raw.turnId ? sanitizeTurnId(raw.turnId) : '';
+  if (raw.turnId && !turnId) return null;
+  const term = typeof raw.terminalKind === 'string' ? raw.terminalKind : '';
+  if (term && term !== 'completed' && term !== 'stopped' && term !== 'error') return null;
+  const fd = sanitizeFailureDetailObj(raw.failureDetail);
+  if (fd === undefined) return null;
+  const numNonNeg = v => (Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
+  const startedAt = numNonNeg(raw.startedAt ?? 0);
+  const firstExecAt = numNonNeg(raw.firstExecAt ?? 0);
+  const lastExecAt = numNonNeg(raw.lastExecAt ?? 0);
+  const terminalAt = numNonNeg(raw.terminalAt ?? 0);
+  const completedAt = numNonNeg(raw.completedAt ?? 0);
+  const stoppedAt = numNonNeg(raw.stoppedAt ?? 0);
+  const failedAt = numNonNeg(raw.failedAt ?? 0);
+  if (raw.compactAt != null && numNonNeg(raw.compactAt) === null) return null;
+  if (startedAt === null || firstExecAt === null || lastExecAt === null || terminalAt === null
+    || completedAt === null || stoppedAt === null || failedAt === null) return null;
+  if (term === 'completed' && (failedAt > 0 || stoppedAt > 0 || raw.failureDetail != null)) return null;
+  if (term === 'error' && (completedAt > 0 || stoppedAt > 0)) return null;
+  if (term === 'stopped' && (completedAt > 0 || failedAt > 0 || raw.failureDetail != null)) return null;
+  if (!term && (completedAt > 0 || failedAt > 0 || stoppedAt > 0 || terminalAt > 0 || raw.failureDetail != null)) return null;
+  const turnSeq = raw.turnSeq == null ? null : (Number.isSafeInteger(raw.turnSeq) && raw.turnSeq >= 0 ? raw.turnSeq : undefined);
+  if (turnSeq === undefined) return null;
+  const order = Number.isSafeInteger(raw.order) && raw.order >= 0 ? raw.order : 0;
+  const activePhase = typeof raw.activePhase === 'string' && raw.activePhase.length <= 24 ? raw.activePhase : 'idle';
+  if (!term && startedAt === 0 && firstExecAt === 0 && lastExecAt === 0 && activePhase === 'idle' && !raw.waitingForInput) return null;
+  const lastToolName = typeof raw.lastToolName === 'string' ? raw.lastToolName.slice(0, 64) : null;
+  const lastToolKind = typeof raw.lastToolKind === 'string' ? raw.lastToolKind.slice(0, 32) : null;
+  return {
+    key,
+    turnId,
+    turnSeq,
+    startedAt,
+    firstExecAt,
+    lastExecAt,
+    terminalKind: term,
+    terminalAt,
+    completedAt,
+    stoppedAt,
+    failedAt,
+    failureDetail: term === 'error' ? fd : null,
+    activePhase,
+    waitingForInput: Boolean(raw.waitingForInput),
+    lastToolName,
+    lastToolKind,
+    order
+  };
+}
+
+// Desktop auto-titles may end halfway through the first Pulse instruction.
+// Keep only a bounded display title, never substitute it into the stored session or native title.
+const grillStart = /^【需求追问·(快速确认|深度追问|方案评审)】有 \$pulse-grill 时请使用。先查上下文，跳过已知信息。/;
+function firstGrillRequest(p) {
+  const parts = typeof p.message === 'string' ? [p.message] : typeof p.content === 'string' ? [p.content] :
+    Array.isArray(p.content) ? p.content.filter(x=>x?.type==='input_text').map(x=>x.text) : [];
+  for (let raw of parts) {
+    if (typeof raw !== 'string') continue;
+    raw = raw.trimStart();
+    if (/^# Files mentioned by the user:/.test(raw)) raw = raw.split(/^## My request:\s*/m,2)[1] || '';
+    if (!raw || /^(?:# AGENTS\.md instructions|<environment_context>|<permissions instructions>|<send_user_message_question_reply>)/.test(raw)) continue;
+    const mode = grillStart.exec(raw);
+    if (!mode) return null;
+    const head = raw.slice(0,260).match(/^.+?发问后立即等待我的实际回复，不代答、不提前总结。发卡成功、预选和超时都不算回答。答完再汇总方案和验收标准，等我明确确认才动手。补充意见不算确认。(?=\s|$)/);
+    const body = head && raw.slice(head[0].length).trimStart().split(/\r?\n/,1)[0].trim().slice(0,100);
+    return body ? { mode:mode[1], body } : null;
+  }
+}
+// A screenshot can take the first user row over the parser's 4 MiB limit.
+// Recover only a complete JSON input_text value from its bounded leading portion.
+function grillFromHeader(text) {
+  for (const line of text.split('\n')) {
+    const start = line.slice(0,32768);
+    if (!start.includes('【需求追问') || !/^.{0,140}"type":"response_item","payload":\{"type":"message".{0,256}"role":"user"/.test(start)) continue;
+    const part = /"type":"input_text","text":("(?:[^"\\]|\\.)*")/.exec(start);
+    if (part) {
+      try { return firstGrillRequest({message:JSON.parse(part[1])}) || null; } catch { return null; }
+    }
+  }
+  return null;
+}
+function grillDisplay(g) {
+  const label = g?.parsers?.find(x=>x.grillTitle)?.grillTitle || g?.primary?.grillTitle;
+  return label ? {grillTitle:label} : {};
+}
+
 class SessionFileParser {
   constructor(filename) {
     this.filename = filename;
@@ -739,6 +1267,8 @@ class SessionFileParser {
     this.depth = 0;
     this.startedAt = 0;
     this.title = '';
+    this.grillTitle = undefined;
+    this.checkGrillHeader = false;
     this.cwd = '';
     this.folderName = '';
     this.model = null;
@@ -784,10 +1314,51 @@ class SessionFileParser {
     this.turnTtftRecorded = false;
     this.lastGenAnchorAt = 0;
     this.turnTools = [];
+    this.turnPlan = null;
     this.waitingForInput = false;
     this.lastErrorAt = 0;
     this.turnFailed = false;
+    this.turnStopped = false;
     this.completedAt = 0;
+    this.stoppedAt = 0;
+    this.failedAt = 0;
+    this.failureDetail = null;
+    this.currentTurnId = null;
+    this.latestTurnId = null;
+    this.latestTurnStartAt = 0;
+    this.activeTurnKey = null;
+    this.latestTurnKey = null;
+    this.anonTurnSeq = 0;
+    this.turns = new Map();
+    this.compactMarkers = new Map();
+    this.pendingCompactedTs = [];
+    this.lastExecEventAt = 0;
+    this.lastTurnEventAt = 0;
+    this.lastExecOrder = 0;
+    this.lastExecKind = 'none';
+    this.subagentTasks = new Map();
+    this.pendingAgentCalls = new Map();
+    this.agentCallSeq = 0;
+  }
+
+  recordSubagentTask(targetKey, goal, ts = 0, seq = 0) {
+    const isUuid = UUID_RE.test(targetKey || '');
+    const isPath = typeof targetKey === 'string' && targetKey.startsWith('path:') && AGENT_PATH_TARGET_RE.test(targetKey.slice(5));
+    if (!isUuid && !isPath) return false;
+    const cleanGoal = sanitizeTaskGoal(goal);
+    if (!cleanGoal) return false;
+    const effTs = Number.isFinite(ts) && ts > 0 ? Math.round(ts) : 0;
+    const effSeq = Number.isSafeInteger(seq) && seq > 0 ? seq : ++this.agentCallSeq;
+    const prev = this.subagentTasks.get(targetKey);
+    if (prev && !isNewerTaskOrder(effTs, effSeq, prev.updatedAt || 0, prev.seq || 0)) return false;
+    if (prev) this.subagentTasks.delete(targetKey);
+    this.subagentTasks.set(targetKey, { goal: cleanGoal, updatedAt: effTs || prev?.updatedAt || 0, seq: effSeq });
+    while (this.subagentTasks.size > MAX_SUBAGENT_TASKS) {
+      const oldest = this.subagentTasks.keys().next().value;
+      if (oldest === undefined) break;
+      this.subagentTasks.delete(oldest);
+    }
+    return true;
   }
 
   async refresh() {
@@ -818,7 +1389,18 @@ class SessionFileParser {
       const preStat = await fsp.stat(this.filename);
       const sameIdentity = (!this.ino || !preStat.ino || preStat.ino === this.ino)
         && (!this.birthtimeMs || !preStat.birthtimeMs || Math.abs(preStat.birthtimeMs - this.birthtimeMs) <= 1);
-      if (preStat.size === this.offset && preStat.mtimeMs === this.mtimeMs && sameIdentity) return false;
+      let titleRecovered = false;
+      if (this.checkGrillHeader && sameIdentity && this.offset && !this.grillTitle) {
+        this.checkGrillHeader = false;
+        const file = await fsp.open(this.filename,'r');
+        try {
+          const buf = Buffer.alloc(Math.min(this.offset,512*1024));
+          const read = await file.read(buf,0,buf.length,0);
+          const label = grillFromHeader(buf.toString('utf8',0,read.bytesRead));
+          if (label) { this.grillTitle = label; titleRecovered = true; }
+        } finally { await file.close(); }
+      }
+      if (preStat.size === this.offset && preStat.mtimeMs === this.mtimeMs && sameIdentity) return titleRecovered;
       handle = await fsp.open(this.filename, 'r');
       const stat = await handle.stat();
       const replacedByMeta = (this.ino && stat.ino && stat.ino !== this.ino)
@@ -843,7 +1425,7 @@ class SessionFileParser {
       if (replacedByMeta || shrunk || sameSizeRewritten || headMismatch) {
         this.reset();
       }
-      if (stat.size === this.offset && stat.mtimeMs === this.mtimeMs && (!this.ino || stat.ino === this.ino)) return false;
+      if (stat.size === this.offset && stat.mtimeMs === this.mtimeMs && (!this.ino || stat.ino === this.ino)) return titleRecovered;
       this.mtimeMs = stat.mtimeMs;
       this.size = stat.size;
       this.ino = Number(stat.ino || 0);
@@ -866,8 +1448,11 @@ class SessionFileParser {
         const text = this.pending + decoded;
         const lines = text.split('\n');
         this.pending = lines.pop() || '';
-        if (this.pending.length > 4 * 1024 * 1024) this.pending = '';
         for (const line of lines) this.processLine(line);
+        if (this.pending.length > 4 * 1024 * 1024) {
+          if (!this.isSubagent && this.grillTitle === undefined) this.grillTitle = grillFromHeader(this.pending.slice(0,32768)) || undefined;
+          this.pending = '';
+        }
       }
       return changed;
     } catch {
@@ -881,11 +1466,14 @@ class SessionFileParser {
     if (!line || !line.trim()) return;
     let row;
     try { row = JSON.parse(line); } catch { return; }
-    const p = row?.payload;
-    if (!p || typeof p !== 'object') return;
-    const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN;
-    if (Number.isFinite(ts) && ts > this.updatedAt) this.updatedAt = ts;
-    const day = Number.isFinite(ts) ? localDay(ts) : null;
+    const p = (row?.payload && typeof row.payload === 'object') ? row.payload : null;
+    if (!p && row?.type !== 'compacted') return;
+    const ts = typeof row.timestamp === 'string'
+      ? Date.parse(row.timestamp)
+      : (typeof row.timestamp === 'number' ? normalizeEpochMs(row.timestamp) : NaN);
+    const evTs = Number.isFinite(ts) && ts > 0 ? Math.round(ts) : 0;
+    if (evTs > this.updatedAt) this.updatedAt = evTs;
+    const day = evTs > 0 ? localDay(evTs) : null;
 
     if (row.type === 'session_meta') {
       // Only the first session_meta defines this file's own identity; forked subagents replay their parent's session_meta later.
@@ -929,6 +1517,19 @@ class SessionFileParser {
         this.cwd = p.cwd.trim();
         this.folderName = path.basename(this.cwd) || '';
       }
+      return;
+    }
+    if (row.type === 'compacted') {
+      const cp = p || {};
+      const rawTid = typeof cp.thread_id === 'string' ? cp.thread_id.trim()
+        : (typeof cp.threadId === 'string' ? cp.threadId.trim()
+        : (typeof row.thread_id === 'string' ? row.thread_id.trim()
+        : (typeof row.threadId === 'string' ? row.threadId.trim() : '')));
+      if (rawTid && this.threadId && rawTid.toLowerCase() !== this.threadId.toLowerCase()) return;
+      const compactTs = evTs || normalizeEpochMs(cp.timestamp ?? cp.compacted_at) || 0;
+      if (compactTs <= 0) return;
+      const evTurnId = sanitizeTurnId(cp.turn_id ?? cp.turnId ?? row.turn_id ?? row.turnId ?? '');
+      this._recordCompactionEvent(evTurnId, compactTs, false, true);
       return;
     }
     if (row.type === 'token_usage_record') {
@@ -986,44 +1587,133 @@ class SessionFileParser {
       if (cum && cum.total_tokens > this.totals.total_tokens) this.totals = cum;
       return;
     }
+    if (this.grillTitle === undefined && !this.isSubagent &&
+        ((row.type === 'response_item' && p.type === 'message' && p.role === 'user') ||
+         (row.type === 'event_msg' && p.type === 'user_message'))) this.grillTitle = firstGrillRequest(p);
     if (row.type === 'response_item') {
       if (p.type === 'function_call' || p.type === 'custom_tool_call') {
-        const callId = String(p.call_id || p.id || Math.random());
+        const rawCallId = p.call_id || p.id ? String(p.call_id || p.id) : '';
         const name = typeof p.name === 'string' ? p.name.slice(0, 64) : 'tool';
+        const isSpawnCall = SPAWN_AGENT_TOOL_RE.test(name);
+        const isDispatchFollowup = !isSpawnCall && FOLLOWUP_DISPATCH_TOOL_RE.test(name);
+        const isCoordCall = !isSpawnCall && !isDispatchFollowup && COORD_AGENT_TOOL_RE.test(name);
+        if (isSpawnCall || isDispatchFollowup || isCoordCall) {
+          const argsObj = parseStructuredToolObj(p.arguments ?? p.input);
+          const goal = extractExplicitTaskGoalFromArgs(argsObj, isCoordCall);
+          const isFollowupLike = isDispatchFollowup || isCoordCall;
+          const directTarget = isFollowupLike ? extractExplicitAgentTarget(argsObj, { allowPath: true }) : '';
+          if (goal) {
+            const seq = ++this.agentCallSeq;
+            const safeCid = sanitizeAgentCallId(rawCallId);
+            if (safeCid) {
+              this.pendingAgentCalls.set(safeCid, {
+                goal,
+                targetKey: directTarget,
+                isFollowup: isFollowupLike,
+                callTs: evTs,
+                seq
+              });
+              while (this.pendingAgentCalls.size > MAX_PENDING_AGENT_CALLS) {
+                const oldest = this.pendingAgentCalls.keys().next().value;
+                if (oldest === undefined) break;
+                this.pendingAgentCalls.delete(oldest);
+              }
+            } else if (isFollowupLike && directTarget) {
+              this.recordSubagentTask(directTarget, goal, evTs, seq);
+            }
+          }
+        }
+        if (this._isStaleInTurnEvent(p, evTs)) return;
+        if (name === 'update_plan') {
+          const parsedPlan = parsePlanItems(parseStructuredToolObj(p.arguments ?? p.input)?.plan);
+          if (parsedPlan) this.turnPlan = parsedPlan;
+        }
+        const callId = rawCallId || String(Math.random());
         const kind = /image|view/i.test(name) ? 'ImageView' : /patch|edit|write/i.test(name) ? 'FileChange' : 'CommandExecution';
+        this.clearTerminalExecState();
         this.recordTurnStepStart(callId, name, kind, p, ts);
         if (/ask_user|request_user_input|ask_question|confirm/i.test(name)) this.waitingForInput = true;
         this.lastToolName = name;
         this.lastToolKind = kind;
         this.activeTurn = true;
         this.activePhase = 'tool';
+        const turnRec = this._ensureActiveTurnRecord(sanitizeTurnId(p.turn_id ?? ''), evTs);
+        turnRec.activePhase = 'tool';
+        turnRec.waitingForInput = this.waitingForInput;
+        turnRec.lastToolName = name;
+        turnRec.lastToolKind = kind;
+        this.markExecEvent(this.waitingForInput ? 'waiting' : 'running', evTs);
+        turnRec.order = this.lastExecOrder;
       } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
         const cid = p.call_id ? String(p.call_id) : '';
+        const safeCid = sanitizeAgentCallId(cid);
+        const pendingAgent = safeCid ? this.pendingAgentCalls.get(safeCid) : null;
+        if (safeCid && pendingAgent) this.pendingAgentCalls.delete(safeCid);
         const started = cid ? this.runningTools.get(cid) : null;
         if (cid) this.runningTools.delete(cid);
+        const outStr = typeof p.output === 'string' ? p.output.slice(0, 120) : '';
+        const isErr = Boolean(p.is_error || p.error || /^error\b|failed|exit code [1-9]/i.test(outStr));
+        if (pendingAgent && !isErr && pendingAgent.goal) {
+          const outTarget = extractExplicitAgentTarget(p.output, { allowPath: pendingAgent.isFollowup })
+            || extractExplicitAgentTarget(p.response, { allowPath: pendingAgent.isFollowup })
+            || pendingAgent.targetKey;
+          if (outTarget) this.recordSubagentTask(outTarget, pendingAgent.goal, pendingAgent.callTs || evTs, pendingAgent.seq);
+        }
         if (started) {
           const dur = Number.isFinite(ts) && started.startedAt ? Math.max(0, ts - started.startedAt) : null;
-          const outStr = typeof p.output === 'string' ? p.output.slice(0, 120) : '';
-          const isErr = Boolean(p.is_error || p.error || /^error\b|failed|exit code [1-9]/i.test(outStr));
           this.recordToolCall(started.name, started.kind, row.timestamp, dur, !isErr, started.label);
           this.recordTurnStepEnd(cid, dur, !isErr, ts);
           if (/ask_user|request_user_input|ask_question|confirm/i.test(started.name)) this.waitingForInput = false;
         }
-        if (Number.isFinite(ts)) this.lastGenAnchorAt = ts;
-        if (this.activeTurn) this.activePhase = this.runningTools.size > 0 ? 'tool' : 'generating';
+        if (Number.isFinite(ts) && (!this.latestTurnStartAt || ts >= this.latestTurnStartAt)) this.lastGenAnchorAt = ts;
+        if (this.activeTurn && !this._isStaleInTurnEvent(p, evTs)) {
+          this.activePhase = this.runningTools.size > 0 ? 'tool' : 'generating';
+          const turnRec = this._ensureActiveTurnRecord(sanitizeTurnId(p.turn_id ?? ''), evTs);
+          turnRec.activePhase = this.activePhase;
+          turnRec.waitingForInput = this.waitingForInput;
+          this.markExecEvent(this.waitingForInput ? 'waiting' : 'running', evTs);
+          turnRec.order = this.lastExecOrder;
+        }
       } else if (p.type === 'reasoning') {
+        if (this._isStaleInTurnEvent(p, evTs)) return;
+        this.clearTerminalExecState();
         this.activeTurn = true;
         this.activePhase = 'thinking';
+        const turnRec = this._ensureActiveTurnRecord(sanitizeTurnId(p.turn_id ?? ''), evTs);
+        turnRec.activePhase = 'thinking';
+        turnRec.waitingForInput = this.waitingForInput;
+        this.markExecEvent(this.waitingForInput ? 'waiting' : 'running', evTs);
+        turnRec.order = this.lastExecOrder;
       } else if (p.type === 'message' && p.role === 'assistant') {
         if (!this.turnFirstTokenAt && Number.isFinite(ts)) this.turnFirstTokenAt = ts;
-        if (this.activeTurn) this.activePhase = 'generating';
+        if (this.activeTurn && !this._isStaleInTurnEvent(p, evTs)) {
+          this.activePhase = 'generating';
+          const turnRec = this._ensureActiveTurnRecord(sanitizeTurnId(p.turn_id ?? ''), evTs);
+          turnRec.activePhase = 'generating';
+          turnRec.waitingForInput = this.waitingForInput;
+          this.markExecEvent(this.waitingForInput ? 'waiting' : 'running', evTs);
+          turnRec.order = this.lastExecOrder;
+        }
       }
       return;
     }
     if (row.type === 'event_msg') {
       if (p.type === 'task_started') {
-        this.turnFailed = false;
-        this.completedAt = 0;
+        const rawTurnId = (typeof p.turn_id === 'string' && p.turn_id.trim()) ? p.turn_id.trim().slice(0, 96)
+          : (typeof p.turn_id === 'number' && Number.isSafeInteger(p.turn_id) && p.turn_id >= 0 ? String(p.turn_id)
+          : ((typeof p.id === 'string' && p.id.trim()) ? p.id.trim().slice(0, 96)
+          : (typeof p.id === 'number' && Number.isSafeInteger(p.id) && p.id >= 0 ? String(p.id) : null)));
+        const safeTid = sanitizeTurnId(p.turn_id ?? p.id ?? '');
+        if (this._isStaleTaskStarted(safeTid, evTs)) {
+          if (safeTid && evTs > 0) {
+            const staleRec = this._upsertTurn(`id:${safeTid}`, safeTid);
+            if (!staleRec.startedAt || evTs < staleRec.startedAt) staleRec.startedAt = evTs;
+            if (!staleRec.firstExecAt || evTs < staleRec.firstExecAt) staleRec.firstExecAt = evTs;
+            if (evTs > staleRec.lastExecAt) staleRec.lastExecAt = evTs;
+          }
+          return;
+        }
+        this.clearTerminalExecState();
         this.turnSeq += 1;
         this.pendingLegacySteps = this.pendingLegacySteps.filter(it => Boolean(it && it.responseId));
         for (const it of this.pendingLegacySteps) {
@@ -1034,16 +1724,40 @@ class SessionFileParser {
         this.activePhase = 'thinking';
         this.runningTools.clear();
         this.turnTools = [];
+        this.turnPlan = null;
         this.waitingForInput = false;
-        this.turnStartAt = Number.isFinite(ts) ? ts : Date.now();
-        this.lastGenAnchorAt = this.turnStartAt;
+        this.turnStartAt = evTs;
+        this.lastGenAnchorAt = evTs || Date.now();
         this.turnFirstTokenAt = 0;
         this.turnTtftRecorded = false;
-        const turnId = (typeof p.turn_id === 'string' && p.turn_id.trim()) ? p.turn_id.trim().slice(0, 96)
-          : ((typeof p.id === 'string' && p.id.trim()) ? p.id.trim().slice(0, 96) : null);
+        this.currentTurnId = safeTid || null;
+        this.latestTurnId = safeTid || null;
+        if (evTs > this.latestTurnStartAt) this.latestTurnStartAt = evTs;
+        if (evTs > this.lastTurnEventAt) this.lastTurnEventAt = evTs;
+        const turnKey = safeTid ? `id:${safeTid}` : `anon:${++this.anonTurnSeq}`;
+        this.activeTurnKey = turnKey;
+        this.latestTurnKey = turnKey;
+        const turnRec = this._upsertTurn(turnKey, safeTid);
+        turnRec.turnSeq = this.turnSeq;
+        if (evTs > 0) {
+          turnRec.startedAt = turnRec.startedAt ? Math.min(turnRec.startedAt, evTs) : evTs;
+          turnRec.firstExecAt = turnRec.firstExecAt ? Math.min(turnRec.firstExecAt, evTs) : evTs;
+          if (evTs > turnRec.lastExecAt) turnRec.lastExecAt = evTs;
+        }
+        this.pendingCompactedTs = [];
+        turnRec.terminalKind = '';
+        turnRec.terminalAt = 0;
+        turnRec.completedAt = 0;
+        turnRec.stoppedAt = 0;
+        turnRec.failedAt = 0;
+        turnRec.failureDetail = null;
+        turnRec.activePhase = 'thinking';
+        turnRec.waitingForInput = false;
+        this.markExecEvent('running', evTs);
+        turnRec.order = this.lastExecOrder;
         this.currentTurnAgg = {
-          startedAt: this.turnStartAt,
-          turnId,
+          startedAt: evTs || Date.now(),
+          turnId: rawTurnId,
           responseIds: [],
           lastResponseId: null,
           model: this.model || 'Codex',
@@ -1055,33 +1769,49 @@ class SessionFileParser {
           cacheSavedUsd: 0
         };
       } else if (p.type === 'task_complete') {
-        this.turnFailed = false;
-        this.activeTurn = false;
-        this.waitingForInput = false;
-        this.runningTools.clear();
-        for (const st of this.turnTools) if (st.status === 'active') st.status = 'done';
-        if (Number.isFinite(ts)) this.completedAt = ts;
-        this.finalizeTurnAgg(Number.isFinite(ts) ? ts : Date.now());
-        this.activePhase = Number.isFinite(ts) && Date.now() - ts < 6000 ? 'completed' : 'idle';
-      } else if (['turn_aborted', 'turn_failed', 'task_failed'].includes(p.type) ||
-                 (p.type === 'error' && p.will_retry === false)) {
-        this.turnFailed = p.type !== 'turn_aborted' || Boolean(p.error) || /^(error|failed|timeout|interrupted)$/i.test(p.reason || '');
-        this.completedAt = 0;
-        this.activeTurn = false;
-        this.waitingForInput = false;
-        this.runningTools.clear();
-        this.finalizeTurnAgg(Number.isFinite(ts) ? ts : Date.now());
-        this.activePhase = 'idle';
+        const outcome = hasExplicitErrorPayload(p) ? 'error' : 'completed';
+        this._handleTerminalExecEvent(outcome, p, evTs);
+      } else if (p.type === 'item_completed') {
+        const item = (p.item && typeof p.item === 'object' && !Array.isArray(p.item)) ? p.item : null;
+        if (!item || !isContextCompactionItemType(item.type)) return;
+        const rawTid = typeof p.thread_id === 'string' ? p.thread_id.trim()
+          : (typeof p.threadId === 'string' ? p.threadId.trim()
+          : (typeof item.thread_id === 'string' ? item.thread_id.trim()
+          : (typeof item.threadId === 'string' ? item.threadId.trim() : '')));
+        if (rawTid && this.threadId && rawTid.toLowerCase() !== this.threadId.toLowerCase()) return;
+        const compactTs = evTs || normalizeEpochMs(p.timestamp ?? p.completed_at ?? item.completed_at) || 0;
+        if (compactTs <= 0) return;
+        const evTurnId = sanitizeTurnId(p.turn_id ?? p.turnId ?? item.turn_id ?? item.turnId ?? '');
+        this._recordCompactionEvent(evTurnId, compactTs, true, false);
+      } else if (['turn_aborted', 'turn_failed', 'task_failed', 'error', 'stream_error'].includes(p.type)) {
+        const outcome = classifyExecAbortOrError(p);
+        if (outcome === 'error' || outcome === 'stopped') {
+          this._handleTerminalExecEvent(outcome, p, evTs);
+        }
+      } else if (p.type === 'plan_update') {
+        if (!this._isStaleInTurnEvent(p, evTs)) {
+          const parsedPlan = parsePlanItems(p.plan);
+          if (parsedPlan) this.turnPlan = parsedPlan;
+        }
       } else if (p.type === 'exec_command_begin' || p.type === 'patch_apply_begin' || p.type === 'mcp_tool_call_begin') {
+        if (this._isStaleInTurnEvent(p, evTs)) return;
         const id = String(p.call_id || p.id || p.type);
         const kind = p.type === 'patch_apply_begin' ? 'FileChange' : p.type === 'mcp_tool_call_begin' ? 'Extension' : 'CommandExecution';
         const name = typeof p.tool_name === 'string' ? p.tool_name : (p.type === 'patch_apply_begin' ? 'apply_patch' : p.type === 'mcp_tool_call_begin' ? 'mcp_tool' : 'shell');
+        this.clearTerminalExecState();
         this.recordTurnStepStart(id, name, kind, p, ts);
         if (/ask_user|request_user_input|ask_question|confirm/i.test(name)) this.waitingForInput = true;
         this.lastToolKind = kind;
         this.lastToolName = name;
         this.activeTurn = true;
         this.activePhase = 'tool';
+        const turnRec = this._ensureActiveTurnRecord(sanitizeTurnId(p.turn_id ?? ''), evTs);
+        turnRec.activePhase = 'tool';
+        turnRec.waitingForInput = this.waitingForInput;
+        turnRec.lastToolName = name;
+        turnRec.lastToolKind = kind;
+        this.markExecEvent(this.waitingForInput ? 'waiting' : 'running', evTs);
+        turnRec.order = this.lastExecOrder;
       } else if (p.type === 'exec_command_end' || p.type === 'patch_apply_end' || p.type === 'mcp_tool_call_end') {
         const cid = String(p.call_id || p.id || p.type);
         const started = this.runningTools.get(cid);
@@ -1093,8 +1823,15 @@ class SessionFileParser {
           this.recordTurnStepEnd(cid, dur, ok, ts);
           if (/ask_user|request_user_input|ask_question|confirm/i.test(started.name)) this.waitingForInput = false;
         }
-        if (Number.isFinite(ts)) this.lastGenAnchorAt = ts;
-        if (this.activeTurn) this.activePhase = this.runningTools.size > 0 ? 'tool' : 'generating';
+        if (Number.isFinite(ts) && (!this.latestTurnStartAt || ts >= this.latestTurnStartAt)) this.lastGenAnchorAt = ts;
+        if (this.activeTurn && !this._isStaleInTurnEvent(p, evTs)) {
+          this.activePhase = this.runningTools.size > 0 ? 'tool' : 'generating';
+          const turnRec = this._ensureActiveTurnRecord(sanitizeTurnId(p.turn_id ?? ''), evTs);
+          turnRec.activePhase = this.activePhase;
+          turnRec.waitingForInput = this.waitingForInput;
+          this.markExecEvent(this.waitingForInput ? 'waiting' : 'running', evTs);
+          turnRec.order = this.lastExecOrder;
+        }
       } else if (p.type === 'token_count') {
         const info = p.info;
         if (info && typeof info === 'object') {
@@ -1252,6 +1989,368 @@ class SessionFileParser {
         }
       }
     }
+  }
+
+  clearTerminalExecState() {
+    this.turnFailed = false;
+    this.turnStopped = false;
+    this.completedAt = 0;
+    this.stoppedAt = 0;
+    this.failedAt = 0;
+    this.failureDetail = null;
+  }
+
+  markExecEvent(kind, evTs) {
+    this.lastExecOrder += 1;
+    if (evTs > this.lastExecEventAt) this.lastExecEventAt = evTs;
+    this.lastExecKind = VALID_EXEC_KINDS.has(kind) ? kind : 'none';
+  }
+
+  _pruneTurns() {
+    if (this.turns.size <= 32) return;
+    for (const k of this.turns.keys()) {
+      if (this.turns.size <= 32) break;
+      if (k === this.activeTurnKey || k === this.latestTurnKey) continue;
+      this.turns.delete(k);
+    }
+  }
+
+  _upsertTurn(key, turnId = '') {
+    let rec = this.turns.get(key);
+    if (!rec) {
+      rec = {
+        key,
+        turnId: turnId || '',
+        turnSeq: null,
+        startedAt: 0,
+        firstExecAt: 0,
+        lastExecAt: 0,
+        terminalKind: '',
+        terminalAt: 0,
+        completedAt: 0,
+        stoppedAt: 0,
+        failedAt: 0,
+        failureDetail: null,
+        activePhase: 'idle',
+        waitingForInput: false,
+        lastToolName: null,
+        lastToolKind: null,
+        order: 0
+      };
+      this.turns.set(key, rec);
+      this._pruneTurns();
+    } else if (turnId && !rec.turnId) {
+      rec.turnId = turnId;
+    }
+    return rec;
+  }
+
+  _pruneCompactMarkers() {
+    if (this.compactMarkers.size <= MAX_COMPACT_MARKERS) return;
+    for (const k of this.compactMarkers.keys()) {
+      if (this.compactMarkers.size <= MAX_COMPACT_MARKERS) break;
+      if (k === this.activeTurnKey || k === this.latestTurnKey) continue;
+      this.compactMarkers.delete(k);
+    }
+  }
+
+  _addCompactMarker(key, ts, isExplicitItem) {
+    if (!isValidCompactMarkerKey(key) || !Number.isSafeInteger(ts) || ts <= 0) return;
+    let entry = this.compactMarkers.get(key);
+    if (!entry) {
+      entry = { itemTs: [], nativeTs: [] };
+      this.compactMarkers.set(key, entry);
+      this._pruneCompactMarkers();
+    }
+    pushUniqueSortedTs(isExplicitItem ? entry.itemTs : entry.nativeTs, ts, MAX_COMPACT_TS_PER_TURN);
+  }
+
+  _mergeCompactMarkerKey(fromKey, toKey) {
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    const src = this.compactMarkers.get(fromKey);
+    if (!src) return;
+    this.compactMarkers.delete(fromKey);
+    for (const t of src.itemTs) this._addCompactMarker(toKey, t, true);
+    for (const t of src.nativeTs) this._addCompactMarker(toKey, t, false);
+  }
+
+  _recordCompactionEvent(evTurnId, compactTs, isExplicitItem = false, allowSegmentPending = false) {
+    const ts = Number.isFinite(compactTs) && compactTs > 0 ? Math.round(compactTs) : 0;
+    if (!(ts > 0)) return;
+    if (evTurnId) {
+      const key = `id:${evTurnId}`;
+      const existing = this.turns.get(key);
+      if (existing) {
+        if (existing.startedAt > 0 && ts < existing.startedAt) return;
+        if (existing.terminalKind && existing.terminalAt > 0 && ts > existing.terminalAt) return;
+      }
+      this._addCompactMarker(key, ts, isExplicitItem);
+      return;
+    }
+    if (this.activeTurn && this.activeTurnKey) {
+      const rec = this.turns.get(this.activeTurnKey);
+      if (!rec) return;
+      if (rec.startedAt > 0 && ts < rec.startedAt) return;
+      if (this.latestTurnStartAt > 0 && ts < this.latestTurnStartAt) return;
+      this._addCompactMarker(this.activeTurnKey, ts, isExplicitItem);
+      return;
+    }
+    if (allowSegmentPending && this.turns.size === 0) {
+      pushUniqueSortedTs(this.pendingCompactedTs, ts, MAX_PENDING_COMPACTED_TS);
+    }
+  }
+
+  _ensureActiveTurnRecord(evTid, evTs) {
+    let key = this.activeTurnKey;
+    if (!key) {
+      key = evTid ? `id:${evTid}` : `anon:${++this.anonTurnSeq}`;
+      this.activeTurnKey = key;
+      this.latestTurnKey = key;
+      if (evTid) {
+        this.currentTurnId = evTid;
+        this.latestTurnId = evTid;
+      }
+    } else if (evTid && !this.currentTurnId && key.startsWith('anon:')) {
+      const existing = this.turns.get(key);
+      const nextKey = `id:${evTid}`;
+      if (existing && !this.turns.has(nextKey)) {
+        this.turns.delete(key);
+        existing.key = nextKey;
+        existing.turnId = evTid;
+        this.turns.set(nextKey, existing);
+        this._mergeCompactMarkerKey(key, nextKey);
+        key = nextKey;
+        this.activeTurnKey = nextKey;
+        this.latestTurnKey = nextKey;
+        this.currentTurnId = evTid;
+        this.latestTurnId = evTid;
+      }
+    }
+    const rec = this._upsertTurn(key, evTid || this.currentTurnId || '');
+    if (evTs > 0) {
+      if (!rec.firstExecAt || evTs < rec.firstExecAt) rec.firstExecAt = evTs;
+      if (evTs > rec.lastExecAt) rec.lastExecAt = evTs;
+    }
+    return rec;
+  }
+
+  _isStaleTaskStarted(tid, evTs) {
+    if (tid) {
+      const existing = this.turns.get(`id:${tid}`);
+      if (existing && (existing.terminalKind || existing.startedAt > 0)) return true;
+    }
+    if (evTs > 0 && this.latestTurnStartAt > 0 && evTs < this.latestTurnStartAt) return true;
+    if (evTs > 0 && this.lastTurnEventAt > 0 && evTs < this.lastTurnEventAt) return true;
+    return false;
+  }
+
+  _isStaleInTurnEvent(p, evTs) {
+    const evTid = sanitizeTurnId(p?.turn_id ?? '');
+    if (evTid) {
+      const existing = this.turns.get(`id:${evTid}`);
+      if (existing && existing.terminalKind) return true;
+      if (existing && this.latestTurnKey && `id:${evTid}` !== this.latestTurnKey) return true;
+      if (this.activeTurn && this.currentTurnId && evTid !== this.currentTurnId) return true;
+    }
+    if (!this.activeTurn) {
+      if (this.lastExecKind === 'completed' || this.lastExecKind === 'stopped' || this.lastExecKind === 'error') {
+        return true;
+      }
+      if (evTs > 0 && this.lastTurnEventAt > 0 && evTs <= this.lastTurnEventAt) return true;
+      if (evTs > 0 && this.lastExecEventAt > 0 && evTs < this.lastExecEventAt) return true;
+    } else {
+      if (evTs > 0 && this.latestTurnStartAt > 0 && evTs < this.latestTurnStartAt) return true;
+    }
+    return false;
+  }
+
+  _handleTerminalExecEvent(outcome, p, evTs) {
+    const canUseIdAsTurn = ['task_complete', 'turn_aborted', 'turn_failed', 'task_failed'].includes(p.type);
+    const eventTurnId = sanitizeTurnId(p.turn_id ?? (canUseIdAsTurn ? p.id : ''));
+    const existingForEvent = eventTurnId ? this.turns.get(`id:${eventTurnId}`) : null;
+    const differsFromActive = Boolean(this.activeTurn && eventTurnId && this.currentTurnId && eventTurnId !== this.currentTurnId);
+    const isKnownOlderTurn = Boolean(
+      existingForEvent && (
+        (this.latestTurnKey && `id:${eventTurnId}` !== this.latestTurnKey)
+        || (existingForEvent.startedAt > 0 && this.latestTurnStartAt > 0 && existingForEvent.startedAt < this.latestTurnStartAt)
+      )
+    );
+    const isOlderTimestamp = Boolean(evTs > 0 && ((this.latestTurnStartAt > 0 && evTs < this.latestTurnStartAt) || (this.lastTurnEventAt > 0 && evTs < this.lastTurnEventAt)));
+
+    if (differsFromActive || isKnownOlderTurn || isOlderTimestamp) {
+      // Preserve an unknown foreign turn_id in the turn ledger (with startedAt: 0) so cross-segment merge can join it with its real start segment.
+      if (eventTurnId && !existingForEvent) {
+        const foreignRec = this._upsertTurn(`id:${eventTurnId}`, eventTurnId);
+        foreignRec.terminalKind = outcome;
+        foreignRec.terminalAt = evTs || 0;
+        if (evTs > 0) {
+          foreignRec.firstExecAt = evTs;
+          foreignRec.lastExecAt = evTs;
+        }
+        if (outcome === 'completed') foreignRec.completedAt = evTs || 0;
+        else if (outcome === 'stopped') foreignRec.stoppedAt = evTs || 0;
+        else if (outcome === 'error') {
+          foreignRec.failedAt = evTs || 0;
+          foreignRec.failureDetail = {
+            eventAt: evTs || null,
+            turnId: eventTurnId,
+            turnSeq: null,
+            step: this.resolveExplicitFailedStep(p, false),
+            reason: sanitizeFailureReason(p),
+            eventType: String(p.type || 'error').slice(0, 24)
+          };
+        }
+        foreignRec.order = this.lastExecOrder;
+      }
+      return;
+    }
+
+    const explicitStep = outcome === 'error' ? this.resolveExplicitFailedStep(p, true) : '';
+    const activeTurnId = this.activeTurn ? (this.currentTurnId || '') : '';
+    const activeTurnSeq = this.activeTurn && this.turnSeq > 0 ? this.turnSeq : null;
+
+    let targetKey = null;
+    if (eventTurnId) {
+      if (this.activeTurn && this.activeTurnKey && !this.currentTurnId && this.activeTurnKey.startsWith('anon:')) {
+        const activeRec = this.turns.get(this.activeTurnKey);
+        const nextKey = `id:${eventTurnId}`;
+        if (activeRec && !this.turns.has(nextKey)) {
+          const prevKey = this.activeTurnKey;
+          this.turns.delete(prevKey);
+          activeRec.key = nextKey;
+          activeRec.turnId = eventTurnId;
+          this.turns.set(nextKey, activeRec);
+          this._mergeCompactMarkerKey(prevKey, nextKey);
+          this.activeTurnKey = nextKey;
+        }
+      }
+      targetKey = `id:${eventTurnId}`;
+    } else if (this.activeTurn && this.activeTurnKey) {
+      targetKey = this.activeTurnKey;
+    } else {
+      targetKey = `anon:${++this.anonTurnSeq}`;
+    }
+
+    const turnRec = this._upsertTurn(targetKey, eventTurnId || activeTurnId);
+    if (turnRec.turnSeq == null && activeTurnSeq != null) turnRec.turnSeq = activeTurnSeq;
+    if (this.pendingCompactedTs.length > 0 && turnRec.startedAt === 0) {
+      for (const pct of this.pendingCompactedTs) {
+        if (evTs <= 0 || pct <= evTs) this._addCompactMarker(targetKey, pct, false);
+      }
+    }
+    this.pendingCompactedTs = [];
+    if (evTs > 0) {
+      if (!turnRec.firstExecAt || evTs < turnRec.firstExecAt) turnRec.firstExecAt = evTs;
+      if (evTs > turnRec.lastExecAt) turnRec.lastExecAt = evTs;
+    }
+    turnRec.terminalKind = outcome;
+    turnRec.terminalAt = evTs || turnRec.terminalAt;
+    turnRec.waitingForInput = false;
+
+    this.activeTurn = false;
+    this.activeTurnKey = null;
+    this.waitingForInput = false;
+    this.runningTools.clear();
+    this.currentTurnId = null;
+    this.latestTurnKey = targetKey;
+    if (turnRec.turnId) this.latestTurnId = turnRec.turnId;
+
+    if (outcome === 'completed') {
+      this.turnFailed = false;
+      this.turnStopped = false;
+      this.stoppedAt = 0;
+      this.failedAt = 0;
+      this.failureDetail = null;
+      if (evTs > 0) this.completedAt = evTs;
+      turnRec.completedAt = evTs > 0 ? evTs : this.completedAt;
+      turnRec.stoppedAt = 0;
+      turnRec.failedAt = 0;
+      turnRec.failureDetail = null;
+      for (const st of this.turnTools) if (st.status === 'active') st.status = 'done';
+      if (Array.isArray(this.turnPlan)) for (const st of this.turnPlan) if (st.status === 'active') st.status = 'done';
+      this.activePhase = evTs > 0 && Date.now() - evTs < 6000 ? 'completed' : 'idle';
+      turnRec.activePhase = this.activePhase;
+    } else if (outcome === 'error') {
+      this.completedAt = 0;
+      this.turnFailed = true;
+      this.turnStopped = false;
+      this.stoppedAt = 0;
+      this.failedAt = evTs || 0;
+      const fd = {
+        eventAt: evTs || null,
+        turnId: eventTurnId || activeTurnId,
+        turnSeq: activeTurnSeq,
+        step: explicitStep,
+        reason: sanitizeFailureReason(p),
+        eventType: String(p.type || 'error').slice(0, 24)
+      };
+      this.failureDetail = fd;
+      turnRec.completedAt = 0;
+      turnRec.stoppedAt = 0;
+      turnRec.failedAt = this.failedAt;
+      turnRec.failureDetail = { ...fd };
+      for (const st of this.turnTools) if (st.status === 'active') st.status = 'error';
+      if (Array.isArray(this.turnPlan)) for (const st of this.turnPlan) if (st.status === 'active') st.status = 'error';
+      this.activePhase = 'idle';
+      turnRec.activePhase = 'idle';
+    } else {
+      this.completedAt = 0;
+      this.turnFailed = false;
+      this.turnStopped = true;
+      this.failedAt = 0;
+      this.failureDetail = null;
+      this.stoppedAt = evTs || 0;
+      turnRec.completedAt = 0;
+      turnRec.failedAt = 0;
+      turnRec.failureDetail = null;
+      turnRec.stoppedAt = this.stoppedAt;
+      for (const st of this.turnTools) if (st.status === 'active') st.status = 'stopped';
+      if (Array.isArray(this.turnPlan)) for (const st of this.turnPlan) if (st.status === 'active') st.status = 'stopped';
+      this.activePhase = 'idle';
+      turnRec.activePhase = 'idle';
+    }
+    if (evTs > this.lastTurnEventAt) this.lastTurnEventAt = evTs;
+    this.markExecEvent(outcome, evTs);
+    turnRec.order = this.lastExecOrder;
+    this.finalizeTurnAgg(evTs || Date.now());
+  }
+
+  resolveExplicitFailedStep(p = {}, allowCurrentTurn = true) {
+    if (p && typeof p === 'object') {
+      if (allowCurrentTurn && p.call_id) {
+        const cid = String(p.call_id);
+        const activeHit = this.runningTools.get(cid);
+        if (activeHit) return sanitizeStepLabel(activeHit.label || toolLabel(activeHit.name, activeHit.kind));
+        const stepHit = [...this.turnTools].reverse().find(x => x && x.id === cid && (x.status === 'error' || x.status === 'active'));
+        if (stepHit) return sanitizeStepLabel(stepHit.label || toolLabel(stepHit.name, stepHit.kind));
+      }
+      const explicitTool = typeof p.tool_name === 'string' && p.tool_name.trim()
+        ? p.tool_name.trim()
+        : (typeof p.tool === 'string' && p.tool.trim() ? p.tool.trim() : '');
+      if (explicitTool) {
+        const normTool = sanitizeStepLabel(explicitTool);
+        if (normTool) return normTool;
+      }
+      const explicitStepRaw = typeof p.failed_step === 'string' && p.failed_step.trim()
+        ? p.failed_step.trim()
+        : (typeof p.step === 'string' && p.step.trim() ? p.step.trim() : '');
+      if (explicitStepRaw) {
+        const normStep = sanitizeStepLabel(explicitStepRaw);
+        if (normStep) return normStep;
+      }
+    }
+    if (allowCurrentTurn && this.activeTurn && this.runningTools.size > 0) {
+      const live = [...this.runningTools.values()].at(-1);
+      if (live) return sanitizeStepLabel(live.label || toolLabel(live.name, live.kind));
+    }
+    // Only blame the very last step of the current active turn if it explicitly failed; never guess a prior successful step.
+    if (allowCurrentTurn && this.activeTurn && this.turnTools.length > 0) {
+      const lastStep = this.turnTools[this.turnTools.length - 1];
+      if (lastStep && lastStep.status === 'error') {
+        return sanitizeStepLabel(lastStep.label || toolLabel(lastStep.name, lastStep.kind));
+      }
+    }
+    return '';
   }
 
   recordTurnStepStart(id, name, kind, payload = {}, ts) {
@@ -1541,6 +2640,7 @@ class SessionFileParser {
       depth: this.depth,
       startedAt: this.startedAt,
       title: this.title,
+      grillTitle: this.grillTitle,
       cwd: this.cwd,
       folderName: this.folderName,
       model: this.model,
@@ -1605,10 +2705,31 @@ class SessionFileParser {
       turnTtftRecorded: this.turnTtftRecorded,
       lastGenAnchorAt: this.lastGenAnchorAt,
       turnTools: this.turnTools,
+      turnPlan: this.turnPlan,
       waitingForInput: this.waitingForInput,
       lastErrorAt: this.lastErrorAt,
       turnFailed: this.turnFailed,
-      completedAt: this.completedAt
+      turnStopped: this.turnStopped,
+      completedAt: this.completedAt,
+      stoppedAt: this.stoppedAt,
+      failedAt: this.failedAt,
+      failureDetail: this.failureDetail,
+      currentTurnId: this.currentTurnId,
+      latestTurnId: this.latestTurnId,
+      latestTurnStartAt: this.latestTurnStartAt,
+      activeTurnKey: this.activeTurnKey,
+      latestTurnKey: this.latestTurnKey,
+      anonTurnSeq: this.anonTurnSeq,
+      turns: [...this.turns.entries()],
+      compactMarkers: [...this.compactMarkers.entries()],
+      pendingCompactedTs: this.pendingCompactedTs,
+      lastExecEventAt: this.lastExecEventAt,
+      lastTurnEventAt: this.lastTurnEventAt,
+      lastExecOrder: this.lastExecOrder,
+      lastExecKind: this.lastExecKind,
+      agentCallSeq: this.agentCallSeq,
+      subagentTasks: [...this.subagentTasks.entries()],
+      pendingAgentCalls: [...this.pendingAgentCalls.entries()]
     };
   }
 
@@ -1616,6 +2737,105 @@ class SessionFileParser {
     try {
       if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return false;
       if (!Number.isFinite(rec.offset) || rec.offset <= 0) return false;
+      if (Number(rec.schema || 0) < SESSION_CACHE_VERSION) return false;
+      const execKind = typeof rec.lastExecKind === 'string' ? rec.lastExecKind : null;
+      if (!execKind || !VALID_EXEC_KINDS.has(execKind)) return false;
+      const sanitizedFailureDetail = sanitizeFailureDetailObj(rec.failureDetail);
+      if (sanitizedFailureDetail === undefined) return false;
+      if (rec.turnFailed === true && rec.turnStopped === true) return false;
+      if (rec.turnFailed === true && (rec.activeTurn === true || Number(rec.completedAt || 0) > 0 || execKind === 'completed')) return false;
+      if (rec.turnStopped === true && (rec.activeTurn === true || Number(rec.completedAt || 0) > 0 || execKind === 'completed')) return false;
+      if (rec.turnFailed !== true && (Number(rec.failedAt || 0) > 0 || sanitizedFailureDetail !== null)) return false;
+      if (rec.turnStopped !== true && Number(rec.stoppedAt || 0) > 0) return false;
+      if (execKind === 'error' && rec.turnFailed !== true) return false;
+      if (execKind === 'stopped' && rec.turnStopped !== true) return false;
+      if (rec.pendingCompactAt != null && (!Number.isFinite(rec.pendingCompactAt) || rec.pendingCompactAt < 0)) return false;
+      const hydratedPendingCompactedTs = [];
+      if (rec.pendingCompactedTs != null) {
+        if (!Array.isArray(rec.pendingCompactedTs) || rec.pendingCompactedTs.length > MAX_PENDING_COMPACTED_TS) return false;
+        for (const v of rec.pendingCompactedTs) {
+          if (!Number.isSafeInteger(v) || v <= 0) return false;
+          pushUniqueSortedTs(hydratedPendingCompactedTs, v, MAX_PENDING_COMPACTED_TS);
+        }
+      }
+      const hydratedCompactMarkers = new Map();
+      if (rec.compactMarkers != null) {
+        if (!Array.isArray(rec.compactMarkers) || rec.compactMarkers.length > MAX_COMPACT_MARKERS) return false;
+        for (const item of rec.compactMarkers) {
+          if (!Array.isArray(item) || item.length !== 2) return false;
+          const [mk, mv] = item;
+          if (!isValidCompactMarkerKey(mk)) return false;
+          const cleanM = sanitizeCompactMarkerObj(mv);
+          if (!cleanM) return false;
+          hydratedCompactMarkers.set(mk, cleanM);
+        }
+      }
+      if (rec.lastExecEventAt != null && (!Number.isFinite(rec.lastExecEventAt) || rec.lastExecEventAt < 0)) return false;
+      if (rec.lastTurnEventAt != null && (!Number.isFinite(rec.lastTurnEventAt) || rec.lastTurnEventAt < 0)) return false;
+      if (rec.latestTurnStartAt != null && (!Number.isFinite(rec.latestTurnStartAt) || rec.latestTurnStartAt < 0)) return false;
+      if (rec.stoppedAt != null && (!Number.isFinite(rec.stoppedAt) || rec.stoppedAt < 0)) return false;
+      if (rec.failedAt != null && (!Number.isFinite(rec.failedAt) || rec.failedAt < 0)) return false;
+      if (rec.completedAt != null && (!Number.isFinite(rec.completedAt) || rec.completedAt < 0)) return false;
+      if (rec.currentTurnId != null && rec.currentTurnId !== '' && !sanitizeTurnId(rec.currentTurnId)) return false;
+      if (rec.latestTurnId != null && rec.latestTurnId !== '' && !sanitizeTurnId(rec.latestTurnId)) return false;
+      if (rec.turns != null && !Array.isArray(rec.turns)) return false;
+      const hydratedSubagentTasks = new Map();
+      if (rec.subagentTasks != null) {
+        if (!Array.isArray(rec.subagentTasks) || rec.subagentTasks.length > MAX_SUBAGENT_TASKS) return false;
+        for (const item of rec.subagentTasks) {
+          if (!Array.isArray(item) || item.length !== 2) return false;
+          const [tk, tv] = item;
+          const okKey = UUID_RE.test(tk || '') || (typeof tk === 'string' && tk.startsWith('path:') && AGENT_PATH_TARGET_RE.test(tk.slice(5)));
+          if (!okKey || !tv || typeof tv !== 'object' || Array.isArray(tv)) return false;
+          const cleanGoal = sanitizeTaskGoal(tv.goal);
+          if (!cleanGoal || cleanGoal !== tv.goal) return false;
+          if (tv.updatedAt != null && (!Number.isFinite(tv.updatedAt) || tv.updatedAt < 0)) return false;
+          if (tv.seq != null && (!Number.isSafeInteger(tv.seq) || tv.seq < 0)) return false;
+          hydratedSubagentTasks.set(tk, { goal: cleanGoal, updatedAt: Number(tv.updatedAt || 0), seq: Number(tv.seq || 0) });
+        }
+      }
+      const hydratedPendingAgentCalls = new Map();
+      if (rec.pendingAgentCalls != null) {
+        if (!Array.isArray(rec.pendingAgentCalls) || rec.pendingAgentCalls.length > MAX_PENDING_AGENT_CALLS) return false;
+        for (const item of rec.pendingAgentCalls) {
+          if (!Array.isArray(item) || item.length !== 2) return false;
+          const [ck, cv] = item;
+          const safeCk = sanitizeAgentCallId(ck);
+          if (!safeCk || safeCk !== ck || !cv || typeof cv !== 'object' || Array.isArray(cv)) return false;
+          const cleanGoal = sanitizeTaskGoal(cv.goal);
+          if (!cleanGoal || cleanGoal !== cv.goal) return false;
+          const tKey = typeof cv.targetKey === 'string' ? cv.targetKey : '';
+          const okTKey = !tKey || UUID_RE.test(tKey) || (tKey.startsWith('path:') && AGENT_PATH_TARGET_RE.test(tKey.slice(5)));
+          if (!okTKey) return false;
+          if (cv.callTs != null && (!Number.isFinite(cv.callTs) || cv.callTs < 0)) return false;
+          if (cv.seq != null && (!Number.isSafeInteger(cv.seq) || cv.seq < 0)) return false;
+          hydratedPendingAgentCalls.set(safeCk, {
+            goal: cleanGoal,
+            targetKey: tKey,
+            isFollowup: Boolean(cv.isFollowup),
+            callTs: Number(cv.callTs || 0),
+            seq: Number(cv.seq || 0)
+          });
+        }
+      }
+      const hydratedTurns = new Map();
+      if (Array.isArray(rec.turns)) {
+        if (rec.turns.length > 64) return false;
+        for (const item of rec.turns) {
+          if (!Array.isArray(item) || item.length !== 2) return false;
+          const [tk, tv] = item;
+          if (typeof tk !== 'string' || !tk || tk.length > 72) return false;
+          const cleanT = sanitizeTurnRecordObj(tv);
+          if (!cleanT || cleanT.key !== tk) return false;
+          hydratedTurns.set(tk, cleanT);
+        }
+      }
+      if (typeof rec.latestTurnKey === 'string' && hydratedTurns.has(rec.latestTurnKey)) {
+        const lt = hydratedTurns.get(rec.latestTurnKey);
+        if (lt.terminalKind === 'completed' && (rec.turnFailed === true || rec.turnStopped === true)) return false;
+        if (lt.terminalKind === 'error' && rec.turnFailed !== true) return false;
+        if (lt.terminalKind === 'stopped' && rec.turnStopped !== true) return false;
+      }
       const isStr = k => typeof k === 'string' && k.length > 0;
       const isHourKey = k => { const n = Number(k); return Number.isInteger(n) && n >= 0 && n <= 23; };
       const runningTools = safeEntriesMap(rec.runningTools, v => v && typeof v === 'object' && !Array.isArray(v) && typeof v.name === 'string', isStr);
@@ -1640,6 +2860,10 @@ class SessionFileParser {
       }
       if (rec.turnTools != null) {
         if (!Array.isArray(rec.turnTools) || !rec.turnTools.every(x => x && typeof x === 'object' && !Array.isArray(x) && typeof x.label === 'string' && typeof x.status === 'string')) return false;
+      }
+      if (rec.turnPlan != null) {
+        const VALID_PLAN_ST = new Set(['done', 'active', 'pending', 'error', 'stopped']);
+        if (!Array.isArray(rec.turnPlan) || rec.turnPlan.length > 24 || !rec.turnPlan.every(x => x && typeof x === 'object' && !Array.isArray(x) && typeof x.label === 'string' && x.label.length > 0 && sanitizePlanStep(x.label) === x.label && VALID_PLAN_ST.has(x.status))) return false;
       }
       if (rec.turnHistory != null) {
         if (!Array.isArray(rec.turnHistory) || !rec.turnHistory.every(x => x && typeof x === 'object' && !Array.isArray(x) && Number.isFinite(x.tokens))) return false;
@@ -1680,6 +2904,8 @@ class SessionFileParser {
       this.depth = Number(rec.depth || 0);
       this.startedAt = Number(rec.startedAt || 0);
       this.title = String(rec.title || '');
+      this.grillTitle = rec.grillTitle?.mode && typeof rec.grillTitle.body === 'string'
+        ? {mode:rec.grillTitle.mode,body:rec.grillTitle.body.slice(0,100)} : rec.grillTitle === null ? null : undefined;
       this.cwd = String(rec.cwd || '');
       this.folderName = String(rec.folderName || '');
       this.model = rec.model || null;
@@ -1749,10 +2975,33 @@ class SessionFileParser {
       this.turnTtftRecorded = Boolean(rec.turnTtftRecorded);
       this.lastGenAnchorAt = Number(rec.lastGenAnchorAt || 0);
       this.turnTools = Array.isArray(rec.turnTools) ? rec.turnTools : [];
+      this.turnPlan = Array.isArray(rec.turnPlan) && rec.turnPlan.length
+        ? rec.turnPlan.map(x => ({ label: x.label, name: 'plan', kind: 'Plan', status: x.status, durationMs: null }))
+        : null;
       this.waitingForInput = Boolean(rec.waitingForInput);
       this.lastErrorAt = Number(rec.lastErrorAt || 0);
       this.turnFailed = rec.turnFailed === true;
+      this.turnStopped = !this.turnFailed && rec.turnStopped === true;
       this.completedAt = Number(rec.completedAt || 0);
+      this.stoppedAt = this.turnStopped ? Number(rec.stoppedAt || 0) : 0;
+      this.failedAt = this.turnFailed ? Number(rec.failedAt || 0) : 0;
+      this.failureDetail = this.turnFailed ? sanitizedFailureDetail : null;
+      this.currentTurnId = sanitizeTurnId(rec.currentTurnId || '') || null;
+      this.latestTurnId = sanitizeTurnId(rec.latestTurnId || '') || null;
+      this.latestTurnStartAt = Number(rec.latestTurnStartAt || 0);
+      this.activeTurnKey = typeof rec.activeTurnKey === 'string' && hydratedTurns.has(rec.activeTurnKey) ? rec.activeTurnKey : null;
+      this.latestTurnKey = typeof rec.latestTurnKey === 'string' && hydratedTurns.has(rec.latestTurnKey) ? rec.latestTurnKey : null;
+      this.anonTurnSeq = Number.isInteger(rec.anonTurnSeq) && rec.anonTurnSeq >= 0 ? rec.anonTurnSeq : 0;
+      this.turns = hydratedTurns;
+      this.compactMarkers = hydratedCompactMarkers;
+      this.pendingCompactedTs = hydratedPendingCompactedTs;
+      this.lastExecEventAt = Number(rec.lastExecEventAt || 0);
+      this.lastTurnEventAt = Number(rec.lastTurnEventAt || 0);
+      this.lastExecOrder = Number.isInteger(rec.lastExecOrder) && rec.lastExecOrder >= 0 ? rec.lastExecOrder : 0;
+      this.lastExecKind = execKind;
+      this.agentCallSeq = Number.isSafeInteger(rec.agentCallSeq) && rec.agentCallSeq >= 0 ? rec.agentCallSeq : 0;
+      this.subagentTasks = hydratedSubagentTasks;
+      this.pendingAgentCalls = hydratedPendingAgentCalls;
       return true;
     } catch {
       this.reset();
@@ -2739,7 +3988,30 @@ class CodexDataEngine extends EventEmitter {
     this._scanPromise = null;
     this._scanQueued = false;
     this._scanGen = 0;
+    this._pendingByTid = new Map();
+    this._pendingUnknownFiles = new Set();
+    this._pendingScanGen = 0;
     this.stopped = false;
+  }
+
+  _clearProgressivePending() {
+    this._pendingByTid.clear();
+    this._pendingUnknownFiles.clear();
+    this._pendingScanGen = 0;
+  }
+
+  _hasProgressivePending() {
+    return this._pendingUnknownFiles.size > 0 || this._pendingByTid.size > 0;
+  }
+
+  _inferFileThreadHint(filePath) {
+    const existing = this.parsers.get(filePath);
+    if (existing?.threadId && UUID_RE.test(existing.threadId)) return existing.threadId.toLowerCase();
+    const cached = this._cacheMap.get(filePath);
+    if (cached?.threadId && UUID_RE.test(cached.threadId)) return cached.threadId.toLowerCase();
+    const base = path.basename(String(filePath || ''), '.jsonl');
+    const m = ROLLOUT_FILENAME_UUID_RE.exec(base);
+    return m ? m[1].toLowerCase() : null;
   }
 
   setScope(scope) {
@@ -2850,6 +4122,8 @@ class CodexDataEngine extends EventEmitter {
 
   stop() {
     this.stopped = true;
+    this._scanGen += 1;
+    this._clearProgressivePending();
     this._tiboGen += 1;
     try { this._tiboAbort?.abort(); } catch {}
     this._tiboAbort = null;
@@ -2937,6 +4211,7 @@ class CodexDataEngine extends EventEmitter {
       let ok = false;
       try { ok = parser.hydrateCache(cached); } catch { ok = false; }
       if (ok) {
+        parser.checkGrillHeader = !parser.isSubagent && !parser.grillTitle && grillStart.test(this.titleIndex.get(parser.threadId) || parser.title || '');
         this.cacheHits++;
       } else {
         this._cacheMap.delete(filePath);
@@ -3050,6 +4325,7 @@ class CodexDataEngine extends EventEmitter {
   async _scanOnce(initial = false, progressive = false) {
     this.loadDiskCacheOnce();
     const myGen = ++this._scanGen;
+    this._clearProgressivePending();
     const files = await discoverJsonl(this.roots);
     if (this.stopped || myGen !== this._scanGen) return;
     this.titleIndex = await readSessionTitleIndex(this.home);
@@ -3072,51 +4348,181 @@ class CodexDataEngine extends EventEmitter {
         catch { return { f, m: 0 }; }
       }));
       if (this.stopped || myGen !== this._scanGen) return;
-      withMtime.sort((a, b) => b.m - a.m);
-      const hot = withMtime.slice(0, 3).map(x => x.f);
-      const rest = withMtime.slice(3).map(x => x.f);
-      let hotDirty = false;
-      for (const f of hot) {
-        if (this.stopped || myGen !== this._scanGen) return;
-        const parser = this.getOrCreateParser(f);
-        if (await parser.refresh()) hotDirty = true;
+      withMtime.sort((a, b) => (b.m - a.m) || a.f.localeCompare(b.f));
+      const hotQueue = withMtime.slice(0, 3).map(x => x.f);
+      const hotQueued = new Set(hotQueue);
+      const restSet = new Set(withMtime.slice(3).map(x => x.f));
+      const restByHintTid = new Map();
+      const restByParentHint = new Map();
+      const fileHintMap = new Map();
+      const pendingByTid = new Map();
+      const pendingUnknown = new Set();
+      const addMapSet = (map, key, val) => {
+        let s = map.get(key);
+        if (!s) { s = new Set(); map.set(key, s); }
+        s.add(val);
+      };
+      for (const item of withMtime) {
+        const f = item.f;
+        const hint = this._inferFileThreadHint(f);
+        if (hint) {
+          fileHintMap.set(f, hint);
+          addMapSet(pendingByTid, hint, f);
+          if (restSet.has(f)) addMapSet(restByHintTid, hint, f);
+        } else {
+          pendingUnknown.add(f);
+        }
+        if (restSet.has(f)) {
+          const cachedParent = this._cacheMap.get(f)?.parentThreadId;
+          if (cachedParent && UUID_RE.test(cachedParent)) {
+            addMapSet(restByParentHint, cachedParent.toLowerCase(), f);
+          }
+        }
       }
-      if (!this.ipc.selectedThreadId && !this.uiThreadId && !this.uiIsNewChat) {
-        const routeTid = await readLatestDesktopRouteThread();
-        if (routeTid) this.selectedThreadId = routeTid;
-      }
-      if (!this.stopped && myGen === this._scanGen) {
-        try { this.emit('update', this.snapshot()); } catch {}
-      }
+      const markPendingFileDone = (f, hintTid, actualTid = null) => {
+        if (myGen !== this._scanGen) return;
+        this._pendingUnknownFiles.delete(f);
+        for (const lid of [hintTid, actualTid ? actualTid.toLowerCase() : null]) {
+          if (!lid) continue;
+          const set = this._pendingByTid.get(lid);
+          if (set) {
+            set.delete(f);
+            if (set.size === 0) this._pendingByTid.delete(lid);
+          }
+        }
+      };
+      this._pendingByTid = pendingByTid;
+      this._pendingUnknownFiles = pendingUnknown;
+      this._pendingScanGen = myGen;
 
-      void (async () => {
-        try {
-          let changed = false;
-          let parsedAny = hotDirty;
-          for (let i = 0; i < rest.length; i++) {
-            if (this.stopped || myGen !== this._scanGen) return;
-            const f = rest[i];
-            if (!fs.existsSync(f)) continue;
-            const hadCache = this._cacheMap.has(f);
-            const parser = this.getOrCreateParser(f);
-            const refreshed = await parser.refresh();
-            if (this.stopped || myGen !== this._scanGen) {
-              if (!fs.existsSync(f)) this.parsers.delete(f);
-              return;
-            }
-            if (refreshed || hadCache) changed = true;
-            if (refreshed) parsedAny = true;
-            if ((i + 1) % 12 === 0) {
-              await new Promise(r => setImmediate(r));
-            }
+      const pullRestFile = f => {
+        if (!restSet.delete(f)) return;
+        const h = fileHintMap.get(f);
+        if (h) {
+          const rs = restByHintTid.get(h);
+          if (rs) {
+            rs.delete(f);
+            if (rs.size === 0) restByHintTid.delete(h);
           }
+        }
+        const cp = this._cacheMap.get(f)?.parentThreadId;
+        if (cp && UUID_RE.test(cp)) {
+          const ps = restByParentHint.get(cp.toLowerCase());
+          if (ps) {
+            ps.delete(f);
+            if (ps.size === 0) restByParentHint.delete(cp.toLowerCase());
+          }
+        }
+        if (!hotQueued.has(f)) {
+          hotQueued.add(f);
+          hotQueue.push(f);
+        }
+      };
+      const pullSiblingsForId = rawId => {
+        if (!rawId || !UUID_RE.test(rawId)) return;
+        const lid = rawId.toLowerCase();
+        const sibs = restByHintTid.get(lid);
+        if (sibs) {
+          for (const sf of [...sibs]) pullRestFile(sf);
+        }
+        const kids = restByParentHint.get(lid);
+        if (kids) {
+          for (const kf of [...kids]) pullRestFile(kf);
+        }
+      };
+
+      let hotDirty = false;
+      let phase2Launched = false;
+      try {
+        while (hotQueue.length) {
           if (this.stopped || myGen !== this._scanGen) return;
-          if (parsedAny) this.scheduleDiskCacheSave();
-          if (changed && !this.stopped && myGen === this._scanGen) {
-            try { this.emit('update', this.snapshot()); } catch {}
+          const f = hotQueue.shift();
+          const hintBefore = fileHintMap.get(f) || this._inferFileThreadHint(f);
+          const parser = this.getOrCreateParser(f);
+          if (await parser.refresh()) hotDirty = true;
+          if (this.stopped || myGen !== this._scanGen) return;
+          markPendingFileDone(f, hintBefore, parser.threadId);
+          if (parser.threadId) pullSiblingsForId(parser.threadId);
+          if (parser.parentThreadId) pullSiblingsForId(parser.parentThreadId);
+          if (hintBefore && (!parser.threadId || hintBefore !== parser.threadId.toLowerCase())) {
+            pullSiblingsForId(hintBefore);
           }
-        } catch {}
-      })();
+        }
+
+        // Group remaining files so same-thread hinted segments are parsed adjacently in Phase 2.
+        const rest = [];
+        const restAdded = new Set();
+        for (const f of restSet) {
+          if (restAdded.has(f)) continue;
+          const h = fileHintMap.get(f);
+          if (h && restByHintTid.has(h)) {
+            for (const sf of restByHintTid.get(h)) {
+              if (restSet.has(sf) && !restAdded.has(sf)) { restAdded.add(sf); rest.push(sf); }
+            }
+          } else {
+            restAdded.add(f);
+            rest.push(f);
+          }
+        }
+
+        if (!this.ipc.selectedThreadId && !this.uiThreadId && !this.uiIsNewChat) {
+          const routeTid = await readLatestDesktopRouteThread();
+          if (routeTid) this.selectedThreadId = routeTid;
+        }
+        if (!this.stopped && myGen === this._scanGen) {
+          try { this.emit('update', this.snapshot()); } catch {}
+        }
+
+        const hadPendingBeforePhase2 = this._hasProgressivePending();
+        if (!rest.length) {
+          if (myGen === this._scanGen) this._clearProgressivePending();
+          if (hotDirty) this.scheduleDiskCacheSave();
+          return;
+        }
+
+        phase2Launched = true;
+        void (async () => {
+          try {
+            let changed = false;
+            let parsedAny = hotDirty;
+            for (let i = 0; i < rest.length; i++) {
+              if (this.stopped || myGen !== this._scanGen) return;
+              const f = rest[i];
+              const h = fileHintMap.get(f) || null;
+              if (!fs.existsSync(f)) {
+                markPendingFileDone(f, h);
+                continue;
+              }
+              const hadCache = this._cacheMap.has(f);
+              const parser = this.getOrCreateParser(f);
+              const refreshed = await parser.refresh();
+              if (this.stopped || myGen !== this._scanGen) {
+                if (!fs.existsSync(f)) this.parsers.delete(f);
+                return;
+              }
+              markPendingFileDone(f, h, parser.threadId);
+              if (refreshed || hadCache) changed = true;
+              if (refreshed) parsedAny = true;
+              if ((i + 1) % 12 === 0) {
+                await new Promise(r => setImmediate(r));
+              }
+            }
+            if (this.stopped || myGen !== this._scanGen) return;
+            this._clearProgressivePending();
+            if (parsedAny) this.scheduleDiskCacheSave();
+            if ((changed || hadPendingBeforePhase2) && !this.stopped && myGen === this._scanGen) {
+              try { this.emit('update', this.snapshot()); } catch {}
+            }
+          } catch {}
+          finally {
+            if (myGen === this._scanGen) this._clearProgressivePending();
+          }
+        })();
+      } finally {
+        if (myGen === this._scanGen && (this.stopped || !phase2Launched)) {
+          this._clearProgressivePending();
+        }
+      }
       return;
     }
 
@@ -3155,27 +4561,367 @@ class CodexDataEngine extends EventEmitter {
   snapshot(override = null) {
     const allParsers = [...this.parsers.values()];
     allParsers.sort((a, b) => (b.updatedAt || b.mtimeMs) - (a.updatedAt || a.mtimeMs));
-    const STATUS_PRIO = { running: 4, waiting: 3, error: 2, completed: 1, idle: 0 };
     const nowMs = Date.now();
     // No new log entry is guaranteed after task_complete. Expire the transient
     // phase when reading snapshots, leaving history and sidebar status intact.
-    const phaseOf = p => p?.activePhase === 'completed' && nowMs - p.completedAt >= 6000
-      ? 'idle' : (p?.activePhase || 'idle');
+    const phaseOf = p => {
+      if (!p) return 'idle';
+      if (p.activePhase === 'completed') {
+        return (p.completedAt > 0 && nowMs - p.completedAt < 6000) ? 'completed' : 'idle';
+      }
+      if (!p.activeTurn && p.lastExecKind === 'completed' && p.completedAt > 0 && nowMs - p.completedAt >= -1000 && nowMs - p.completedAt < 6000) {
+        return 'completed';
+      }
+      return p.activePhase || 'idle';
+    };
     const isWaitingEffective = p => {
       if (!p || !p.waitingForInput) return false;
-      const lastActAt = p.updatedAt || p.mtimeMs || 0;
+      const lastActAt = p.lastExecEventAt || p.updatedAt || p.mtimeMs || 0;
       return !(lastActAt > 0 && (nowMs - lastActAt > 60 * 60 * 1000));
     };
     const computeSessionStatus = p => {
       if (!p) return 'idle';
-      const lastActAt = p.updatedAt || p.mtimeMs || 0;
+      const lastActAt = p.lastExecEventAt || p.updatedAt || p.mtimeMs || 0;
       const staleRun = lastActAt > 0 && (nowMs - lastActAt > 20 * 60 * 1000);
       if (isWaitingEffective(p)) return 'waiting';
       if (p.activeTurn && !staleRun && ['thinking', 'tool', 'generating'].includes(p.activePhase)) return 'running';
-      // A failed tool call can be retried. Only a failed turn needs attention.
+      // Only an explicit current-turn failure is 'error'; tool retries/non-zero exits never mark a turn failed.
       if (p.turnFailed) return 'error';
+      // Non-error interruption / manual stop is 'stopped', never 'error'.
+      if (p.turnStopped) return 'stopped';
       if (p.completedAt && nowMs - p.completedAt < 600000) return 'completed';
       return 'idle';
+    };
+    const statusUpdatedAtOf = (st, p) => {
+      if (!p) return 0;
+      if (st === 'error') return p.failedAt || p.lastExecEventAt || 0;
+      if (st === 'stopped') return p.stoppedAt || p.lastExecEventAt || 0;
+      if (st === 'completed') return p.completedAt || p.lastExecEventAt || 0;
+      if (st === 'running' || st === 'waiting') return p.lastExecEventAt || p.turnStartAt || 0;
+      return p.completedAt || p.lastExecEventAt || 0;
+    };
+    const turnKindOf = t => {
+      if (!t) return 'none';
+      if (t.terminalKind) return t.terminalKind;
+      if (t.waitingForInput) return 'waiting';
+      if (['thinking', 'tool', 'generating'].includes(t.activePhase)) return 'running';
+      return 'none';
+    };
+    const compareTurnCandidates = (a, b) => {
+      if (a.lastExecAt !== b.lastExecAt) return a.lastExecAt - b.lastExecAt;
+      const aRank = SAME_TS_EXEC_RANK[turnKindOf(a)] || 0;
+      const bRank = SAME_TS_EXEC_RANK[turnKindOf(b)] || 0;
+      if (aRank !== bRank) return aRank - bRank;
+      if (a.startedAt !== b.startedAt) return a.startedAt - b.startedAt;
+      const aSeq = Number(a.turnSeq || 0);
+      const bSeq = Number(b.turnSeq || 0);
+      if (aSeq !== bSeq) return aSeq - bSeq;
+      const aOrd = Number(a.order || 0);
+      const bOrd = Number(b.order || 0);
+      if (aOrd !== bOrd) return aOrd - bOrd;
+      return String(a.canonicalId || '').localeCompare(String(b.canonicalId || ''));
+    };
+    const resolveGroupExecState = (parsers, fallbackPrimary) => {
+      const mergedTurns = new Map();
+      for (const p of parsers) {
+        const pBase = path.basename(String(p.filename || ''));
+        if (p.turns instanceof Map && p.turns.size > 0) {
+          for (const rawRec of p.turns.values()) {
+            const isLatestInParser = rawRec.key === p.latestTurnKey;
+            const effCompletedAt = (isLatestInParser && rawRec.terminalKind === 'completed')
+              ? (p.completedAt || 0)
+              : (rawRec.completedAt || 0);
+            const effActivePhase = (isLatestInParser && !rawRec.terminalKind && p.activeTurn)
+              ? (p.activePhase || rawRec.activePhase || 'idle')
+              : (rawRec.activePhase || 'idle');
+            const effWaiting = (isLatestInParser && !rawRec.terminalKind && p.activeTurn)
+              ? Boolean(p.waitingForInput)
+              : Boolean(rawRec.waitingForInput);
+            const cand = {
+              canonicalId: rawRec.turnId ? `id:${rawRec.turnId}` : `anon:${pBase}:${rawRec.key}`,
+              rawKey: rawRec.key,
+              turnId: rawRec.turnId || '',
+              turnSeq: rawRec.turnSeq ?? null,
+              startedAt: Number(rawRec.startedAt || 0),
+              firstExecAt: Number(rawRec.firstExecAt || 0),
+              lastExecAt: Number(rawRec.lastExecAt || 0),
+              terminalKind: rawRec.terminalKind || '',
+              terminalAt: Number(rawRec.terminalAt || 0),
+              completedAt: Number(effCompletedAt || 0),
+              stoppedAt: Number(rawRec.stoppedAt || 0),
+              failedAt: Number(rawRec.failedAt || 0),
+              failureDetail: rawRec.terminalKind === 'error' && rawRec.failureDetail ? { ...rawRec.failureDetail } : null,
+              activePhase: effActivePhase,
+              waitingForInput: effWaiting,
+              lastToolName: rawRec.lastToolName || null,
+              lastToolKind: rawRec.lastToolKind || null,
+              order: Number(rawRec.order || 0),
+              sourceParser: p,
+              singleParser: p,
+              sourceBase: pBase
+            };
+            const prev = mergedTurns.get(cand.canonicalId);
+            if (!prev) {
+              mergedTurns.set(cand.canonicalId, cand);
+            } else {
+              prev.singleParser = prev.singleParser === p ? p : null;
+              const prevLastExecAt = prev.lastExecAt;
+              const prevOrder = prev.order;
+              if (cand.startedAt > 0) {
+                prev.startedAt = prev.startedAt > 0 ? Math.min(prev.startedAt, cand.startedAt) : cand.startedAt;
+              }
+              if (cand.firstExecAt > 0) {
+                prev.firstExecAt = prev.firstExecAt > 0 ? Math.min(prev.firstExecAt, cand.firstExecAt) : cand.firstExecAt;
+              }
+              if ((cand.turnSeq || 0) > (prev.turnSeq || 0)) prev.turnSeq = cand.turnSeq;
+              if (cand.terminalKind && !prev.terminalKind) {
+                prev.terminalKind = cand.terminalKind;
+                prev.terminalAt = cand.terminalAt;
+                prev.completedAt = cand.completedAt;
+                prev.stoppedAt = cand.stoppedAt;
+                prev.failedAt = cand.failedAt;
+                prev.failureDetail = cand.failureDetail;
+                prev.activePhase = cand.activePhase;
+                prev.waitingForInput = false;
+                prev.lastToolName = cand.lastToolName;
+                prev.lastToolKind = cand.lastToolKind;
+                prev.sourceParser = p;
+                prev.sourceBase = pBase;
+              } else if (cand.terminalKind && prev.terminalKind) {
+                const pickCand = (cand.terminalAt !== prev.terminalAt)
+                  ? cand.terminalAt > prev.terminalAt
+                  : ((SAME_TS_EXEC_RANK[cand.terminalKind] || 0) !== (SAME_TS_EXEC_RANK[prev.terminalKind] || 0)
+                      ? (SAME_TS_EXEC_RANK[cand.terminalKind] || 0) > (SAME_TS_EXEC_RANK[prev.terminalKind] || 0)
+                      : cand.sourceBase.localeCompare(prev.sourceBase) > 0);
+                if (pickCand) {
+                  prev.terminalKind = cand.terminalKind;
+                  prev.terminalAt = cand.terminalAt;
+                  prev.completedAt = cand.completedAt;
+                  prev.stoppedAt = cand.stoppedAt;
+                  prev.failedAt = cand.failedAt;
+                  prev.failureDetail = cand.failureDetail;
+                  prev.activePhase = cand.activePhase;
+                  prev.waitingForInput = false;
+                  prev.lastToolName = cand.lastToolName;
+                  prev.lastToolKind = cand.lastToolKind;
+                  prev.sourceParser = p;
+                  prev.sourceBase = pBase;
+                }
+              } else if (!cand.terminalKind && !prev.terminalKind) {
+                const pickCand = (cand.lastExecAt !== prevLastExecAt)
+                  ? cand.lastExecAt > prevLastExecAt
+                  : ((SAME_TS_EXEC_RANK[turnKindOf(cand)] || 0) !== (SAME_TS_EXEC_RANK[turnKindOf(prev)] || 0)
+                      ? (SAME_TS_EXEC_RANK[turnKindOf(cand)] || 0) > (SAME_TS_EXEC_RANK[turnKindOf(prev)] || 0)
+                      : (cand.order !== prevOrder
+                          ? cand.order > prevOrder
+                          : cand.sourceBase.localeCompare(prev.sourceBase) > 0));
+                if (pickCand) {
+                  if (cand.activePhase && cand.activePhase !== 'idle') prev.activePhase = cand.activePhase;
+                  else if (!prev.activePhase) prev.activePhase = 'idle';
+                  prev.waitingForInput = cand.waitingForInput || (cand.activePhase === 'idle' ? prev.waitingForInput : false);
+                  if (cand.lastToolName) prev.lastToolName = cand.lastToolName;
+                  if (cand.lastToolKind) prev.lastToolKind = cand.lastToolKind;
+                  if (cand.activePhase !== 'idle' || cand.waitingForInput) {
+                    prev.sourceParser = p;
+                    prev.sourceBase = pBase;
+                  }
+                } else if (prev.activePhase === 'idle' && !prev.waitingForInput && (cand.activePhase !== 'idle' || cand.waitingForInput)) {
+                  prev.activePhase = cand.activePhase;
+                  prev.waitingForInput = cand.waitingForInput;
+                  if (cand.lastToolName) prev.lastToolName = cand.lastToolName;
+                  if (cand.lastToolKind) prev.lastToolKind = cand.lastToolKind;
+                  prev.sourceParser = p;
+                  prev.sourceBase = pBase;
+                }
+              }
+              if (cand.lastExecAt > prev.lastExecAt) prev.lastExecAt = cand.lastExecAt;
+              if (cand.order > prev.order) prev.order = cand.order;
+            }
+          }
+        } else if (p.lastExecKind && p.lastExecKind !== 'none') {
+          const cid = `legacy:${pBase}`;
+          mergedTurns.set(cid, {
+            canonicalId: cid,
+            turnId: p.latestTurnId || p.currentTurnId || '',
+            turnSeq: p.turnSeq || null,
+            startedAt: Number(p.turnStartAt || 0),
+            firstExecAt: Number(p.turnStartAt || p.lastExecEventAt || 0),
+            lastExecAt: Number(p.lastExecEventAt || 0),
+            terminalKind: ['completed', 'stopped', 'error'].includes(p.lastExecKind) ? p.lastExecKind : '',
+            terminalAt: Number(p.failedAt || p.stoppedAt || p.completedAt || p.lastExecEventAt || 0),
+            completedAt: Number(p.completedAt || 0),
+            stoppedAt: Number(p.stoppedAt || 0),
+            failedAt: Number(p.failedAt || 0),
+            failureDetail: p.turnFailed && p.failureDetail ? { ...p.failureDetail } : null,
+            activePhase: p.activePhase || 'idle',
+            waitingForInput: Boolean(p.waitingForInput),
+            lastToolName: p.lastToolName || null,
+            lastToolKind: p.lastToolKind || null,
+            order: Number(p.lastExecOrder || 0),
+            sourceParser: p,
+            singleParser: p,
+            sourceBase: pBase
+          });
+        }
+      }
+
+      if (mergedTurns.size === 0) {
+        const ep = fallbackPrimary;
+        const st = computeSessionStatus(ep);
+        return {
+          execPrimary: ep,
+          status: st,
+          activeTurn: Boolean(ep?.activeTurn && (st === 'running' || st === 'waiting')),
+          activePhase: phaseOf(ep),
+          waitingForInput: st === 'waiting',
+          turnStartedAt: ep?.turnStartAt > 0 ? ep.turnStartAt : null,
+          completedAt: ep?.completedAt || 0,
+          stoppedAt: st === 'stopped' ? (ep?.stoppedAt || ep?.lastExecEventAt || 0) : 0,
+          failedAt: st === 'error' ? (ep?.failedAt || ep?.lastExecEventAt || 0) : 0,
+          lastExecEventAt: ep?.lastExecEventAt || 0,
+          statusUpdatedAt: statusUpdatedAtOf(st, ep),
+          failureDetail: st === 'error' && ep?.failureDetail ? { ...ep.failureDetail } : null,
+          compactSignal: null
+        };
+      }
+
+      let maxKnownStartAt = 0;
+      const maxSeqAtStartByParser = new Map();
+      for (const t of mergedTurns.values()) {
+        if (t.startedAt > maxKnownStartAt) maxKnownStartAt = t.startedAt;
+      }
+      if (maxKnownStartAt > 0) {
+        for (const t of mergedTurns.values()) {
+          if (t.singleParser && t.startedAt === maxKnownStartAt) {
+            const curMax = maxSeqAtStartByParser.get(t.singleParser) || 0;
+            const seq = Number(t.turnSeq || 0);
+            if (seq > curMax) maxSeqAtStartByParser.set(t.singleParser, seq);
+          }
+        }
+      }
+
+      const candidates = [];
+      for (const t of mergedTurns.values()) {
+        // Any turn that started strictly earlier than the newest known task_started is superseded (even if its terminal event arrived late).
+        if (maxKnownStartAt > 0 && t.startedAt > 0 && t.startedAt < maxKnownStartAt) continue;
+        // Within a single file at the exact same millisecond, a strictly older turnSeq is superseded by the newer turnSeq.
+        if (maxKnownStartAt > 0 && t.singleParser && t.startedAt === maxKnownStartAt) {
+          const maxSeq = maxSeqAtStartByParser.get(t.singleParser) || 0;
+          if (maxSeq > 0 && Number(t.turnSeq || 0) < maxSeq) continue;
+        }
+        candidates.push(t);
+      }
+
+      let winner = candidates[0] || [...mergedTurns.values()][0];
+      for (let i = 1; i < candidates.length; i++) {
+        if (compareTurnCandidates(candidates[i], winner) > 0) winner = candidates[i];
+      }
+
+      const ep = winner.sourceParser || fallbackPrimary;
+      const lastActAt = winner.lastExecAt || ep?.updatedAt || ep?.mtimeMs || 0;
+      let status = 'idle';
+      if (!winner.terminalKind) {
+        const waitEff = winner.waitingForInput && !(lastActAt > 0 && (nowMs - lastActAt > 60 * 60 * 1000));
+        const staleRun = lastActAt > 0 && (nowMs - lastActAt > 20 * 60 * 1000);
+        if (waitEff) status = 'waiting';
+        else if (!staleRun && ['thinking', 'tool', 'generating'].includes(winner.activePhase)) status = 'running';
+      } else if (winner.terminalKind === 'error') {
+        status = 'error';
+      } else if (winner.terminalKind === 'stopped') {
+        status = 'stopped';
+      } else if (winner.terminalKind === 'completed') {
+        status = (winner.completedAt > 0 && nowMs - winner.completedAt < 600000) ? 'completed' : 'idle';
+      }
+
+      const completedAt = winner.terminalKind === 'completed' ? (winner.completedAt || 0) : 0;
+      const stoppedAt = status === 'stopped' ? (winner.stoppedAt || winner.terminalAt || winner.lastExecAt || 0) : 0;
+      const failedAt = status === 'error' ? (winner.failedAt || winner.terminalAt || winner.lastExecAt || 0) : 0;
+      const lastExecEventAt = winner.lastExecAt || 0;
+      const turnStartedAt = winner.startedAt > 0 ? winner.startedAt : null;
+      let statusUpdatedAt = 0;
+      if (status === 'error') statusUpdatedAt = failedAt || lastExecEventAt || 0;
+      else if (status === 'stopped') statusUpdatedAt = stoppedAt || lastExecEventAt || 0;
+      else if (status === 'completed') statusUpdatedAt = completedAt || lastExecEventAt || 0;
+      else if (status === 'running' || status === 'waiting') statusUpdatedAt = lastExecEventAt || winner.startedAt || 0;
+      else statusUpdatedAt = completedAt || lastExecEventAt || 0;
+
+      let activePhase = 'idle';
+      if (winner.terminalKind === 'completed') {
+        activePhase = (completedAt > 0 && nowMs - completedAt >= -1000 && nowMs - completedAt < 6000) ? 'completed' : 'idle';
+      } else if (!winner.terminalKind) {
+        activePhase = winner.activePhase || 'idle';
+      }
+
+      const lowerBound = winner.startedAt > 0 ? winner.startedAt : 0;
+      const terminalBound = winner.terminalKind
+        ? (winner.terminalAt > 0
+            ? winner.terminalAt
+            : (winner.terminalKind === 'completed' ? (winner.completedAt || 0)
+              : (winner.terminalKind === 'error' ? (winner.failedAt || 0) : (winner.stoppedAt || 0))))
+        : 0;
+      const isValidCompactTs = t => {
+        if (!(Number.isFinite(t) && t > 0)) return false;
+        if (lowerBound > 0 && t < lowerBound) return false;
+        if (terminalBound > 0 && t > terminalBound) return false;
+        return true;
+      };
+      let bestItemCompactAt = 0;
+      let bestNativeCompactAt = 0;
+      const markerKey = winner.turnId ? `id:${winner.turnId}` : (winner.rawKey || '');
+      const markerParsers = winner.turnId ? parsers : (winner.singleParser ? [winner.singleParser] : []);
+      if (markerKey) {
+        for (const p of markerParsers) {
+          const entry = p.compactMarkers instanceof Map ? p.compactMarkers.get(markerKey) : null;
+          if (!entry) continue;
+          for (const t of (entry.itemTs || [])) {
+            if (isValidCompactTs(t) && t > bestItemCompactAt) bestItemCompactAt = t;
+          }
+          for (const t of (entry.nativeTs || [])) {
+            if (isValidCompactTs(t) && t > bestNativeCompactAt) bestNativeCompactAt = t;
+          }
+        }
+      }
+      let winnerCompactAt = bestItemCompactAt || bestNativeCompactAt;
+      if (!winnerCompactAt && lowerBound > 0) {
+        for (const p of parsers) {
+          const pList = Array.isArray(p.pendingCompactedTs) ? p.pendingCompactedTs : [];
+          for (const t of pList) {
+            if (isValidCompactTs(t) && t > winnerCompactAt) winnerCompactAt = t;
+          }
+        }
+      }
+      const compactTurnId = typeof winner.turnId === 'string' ? winner.turnId : '';
+      const compactStartedAt = winner.startedAt > 0 ? Math.round(winner.startedAt) : 0;
+      const compactCompletedAt = completedAt > 0 ? Math.round(completedAt) : 0;
+      const compactFailedAt = failedAt > 0 ? Math.round(failedAt) : 0;
+      const compactStoppedAt = stoppedAt > 0 ? Math.round(stoppedAt) : 0;
+      const compactEventAt = winnerCompactAt > 0 ? Math.round(winnerCompactAt) : 0;
+      const compactSignal = (compactTurnId || compactStartedAt || compactCompletedAt || compactFailedAt || compactStoppedAt || compactEventAt)
+        ? {
+            turnId: compactTurnId,
+            startedAt: compactStartedAt,
+            completedAt: compactCompletedAt,
+            failedAt: compactFailedAt,
+            stoppedAt: compactStoppedAt,
+            compactAt: compactEventAt
+          }
+        : null;
+
+      return {
+        execPrimary: ep,
+        status,
+        activeTurn: status === 'running' || status === 'waiting',
+        activePhase,
+        waitingForInput: status === 'waiting',
+        turnStartedAt,
+        completedAt,
+        stoppedAt,
+        failedAt,
+        lastExecEventAt,
+        statusUpdatedAt,
+        failureDetail: status === 'error' && winner.failureDetail ? { ...winner.failureDetail } : null,
+        compactSignal
+      };
     };
 
     // Group paginated rollout files sharing the same canonical threadId into logical threads
@@ -3213,13 +4959,19 @@ class CodexDataEngine extends EventEmitter {
     }
 
     // Deduplicate per-thread token & cost metrics across paginated rollout files (exact multi-model pricing)
+    const hasPendingUnknown = this._pendingScanGen === this._scanGen && this._pendingUnknownFiles.size > 0;
+    const isThreadStatusDeferred = tid => {
+      if (this._pendingScanGen !== this._scanGen) return false;
+      if (hasPendingUnknown) return true;
+      if (!tid || this._pendingByTid.size === 0) return false;
+      return this._pendingByTid.has(String(tid).toLowerCase());
+    };
     const threadGroups = [...groupMap.values()];
     for (const g of threadGroups) {
       const respMap = new Map();
       let maxLegacyTotals = emptyUsage();
       let canonicalLegacyParser = g.primary;
       let bestModel = g.primary.model || '';
-      let status = 'idle';
       const toolEvents = [];
       let errorCalls = 0;
       let compactions = 0;
@@ -3233,14 +4985,39 @@ class CodexDataEngine extends EventEmitter {
           canonicalLegacyParser = p;
         }
         compactions += p.compactions || 0;
-        const st = computeSessionStatus(p);
-        if ((STATUS_PRIO[st] || 0) > (STATUS_PRIO[status] || 0)) status = st;
         for (const [k, r] of p.responses) respMap.set(k, r);
         for (const tc of p.toolHistory) {
           toolEvents.push(tc);
           if (!tc.ok) errorCalls += 1;
         }
       }
+      const statusDeferred = isThreadStatusDeferred(g.threadId);
+      const execState = statusDeferred
+        ? {
+            execPrimary: g.primary,
+            status: 'idle',
+            activeTurn: false,
+            activePhase: 'idle',
+            waitingForInput: false,
+            turnStartedAt: null,
+            completedAt: 0,
+            stoppedAt: 0,
+            failedAt: 0,
+            lastExecEventAt: 0,
+            statusUpdatedAt: 0,
+            failureDetail: null,
+            compactSignal: null
+          }
+        : resolveGroupExecState(g.parsers, g.primary);
+      g.statusDeferred = statusDeferred;
+      const execPrimary = execState.execPrimary;
+      const status = execState.status;
+      const completedAt = execState.completedAt;
+      const stoppedAt = execState.stoppedAt;
+      const failedAt = execState.failedAt;
+      const lastExecEventAt = execState.lastExecEventAt;
+      const statusUpdatedAt = execState.statusUpdatedAt;
+      const failureDetail = execState.failureDetail;
       bestModel = bestModel || 'Codex';
       g.model = bestModel;
       g.canonicalLegacyParser = canonicalLegacyParser;
@@ -3303,8 +5080,19 @@ class CodexDataEngine extends EventEmitter {
       g.cacheHitRate = cumulativeCacheRate;
       g.latestCacheRate = latestCacheRate;
       g.turnCount = respMap.size + (hasUnreconciledLegacy ? (canonicalLegacyParser.legacyRequestCount || g.primary.turnHistory.length || 0) : 0);
+      g.execPrimary = execPrimary;
       g.compactions = compactions;
       g.status = status;
+      g.activeTurn = execState.activeTurn;
+      g.activePhase = execState.activePhase;
+      g.turnStartedAt = execState.turnStartedAt;
+      g.completedAt = completedAt;
+      g.stoppedAt = stoppedAt;
+      g.failedAt = failedAt;
+      g.lastExecEventAt = lastExecEventAt;
+      g.statusUpdatedAt = statusUpdatedAt;
+      g.failureDetail = failureDetail;
+      g.compactSignal = execState.compactSignal || null;
       g.toolCalls = toolEvents.length;
       g.errorCalls = errorCalls;
       g.recentTools = toolEvents
@@ -3389,10 +5177,49 @@ class CodexDataEngine extends EventEmitter {
     const blankUiSession = Boolean(isNewChat || (pendingSelectedTid && !activeGroup));
 
     const active = activeGroup?.primary || null;
+    const activeExec = activeGroup?.execPrimary || active;
     const soloSubagent = Boolean(activeGroup?.isSubagent);
+    const orderSubagentTree = (rootId, rawList) => {
+      if (!rawList?.length || !rootId) return [];
+      const famIds = new Set(rawList.map(x => x.threadId).filter(Boolean));
+      const byParent = new Map();
+      const pushKid = (pid, sg) => {
+        if (!byParent.has(pid)) byParent.set(pid, []);
+        byParent.get(pid).push(sg);
+      };
+      for (const sg of rawList) {
+        const directPid = (sg.parentThreadId && famIds.has(sg.parentThreadId) && sg.parentThreadId !== sg.threadId)
+          ? sg.parentThreadId
+          : rootId;
+        pushKid(directPid, sg);
+      }
+      const sortKids = arr => arr.sort((a, b) =>
+        ((DISPLAY_STATUS_PRIO[b.status] || 0) - (DISPLAY_STATUS_PRIO[a.status] || 0))
+        || ((b.updatedAt || 0) - (a.updatedAt || 0))
+        || String(a.threadId || '').localeCompare(String(b.threadId || ''))
+      );
+      for (const arr of byParent.values()) sortKids(arr);
+      const ordered = [];
+      const visited = new Set();
+      const walk = (pid, depth) => {
+        for (const sg of (byParent.get(pid) || [])) {
+          if (visited.has(sg)) continue;
+          visited.add(sg);
+          sg._treeDepth = Math.min(6, Math.max(1, depth));
+          ordered.push(sg);
+          if (sg.threadId && byParent.has(sg.threadId)) walk(sg.threadId, depth + 1);
+        }
+      };
+      walk(rootId, 1);
+      for (const sg of sortKids(rawList.filter(x => !visited.has(x)))) {
+        sg._treeDepth = Math.min(6, Math.max(1, sg.depth || 1));
+        ordered.push(sg);
+      }
+      return ordered;
+    };
     const activeMainGroup = activeGroup ? (activeGroup.isSubagent ? resolveRootMain(activeGroup) : activeGroup) : null;
-    const activeSubagentsRaw = (activeMainGroup?.threadId ? (childrenByRoot.get(activeMainGroup.threadId) || []) : []).slice();
-    activeSubagentsRaw.sort((a, b) => (STATUS_PRIO[b.status] - STATUS_PRIO[a.status]) || (b.updatedAt - a.updatedAt));
+    const rawSubFamily = (activeMainGroup?.threadId ? (childrenByRoot.get(activeMainGroup.threadId) || []) : []).slice();
+    const activeSubagentsRaw = orderSubagentTree(activeMainGroup?.threadId, rawSubFamily);
 
     const resolveGroupTitle = g => {
       if (!g) return '本地会话';
@@ -3679,7 +5506,7 @@ class CodexDataEngine extends EventEmitter {
       pb.tokens += g.tokens || 0;
       pb.costUsd += g.costUsd || 0;
       pb.cacheSavedUsd += g.cacheSavedUsd || 0;
-      if ((STATUS_PRIO[g.status] || 0) > (STATUS_PRIO[pb.status] || 0)) pb.status = g.status;
+      if ((DISPLAY_STATUS_PRIO[g.status] || 0) > (DISPLAY_STATUS_PRIO[pb.status] || 0)) pb.status = g.status;
       if (g.updatedAt > pb.updatedAt) {
         pb.updatedAt = g.updatedAt;
         if (g.cwd) pb.cwd = g.cwd;
@@ -3887,42 +5714,178 @@ class CodexDataEngine extends EventEmitter {
       const t = [...parser.runningTools.values()].at(-1);
       return t.label || toolLabel(t.name, t.kind);
     };
-    const serializeSubagentItem = sg => ({
-      threadId: sg.threadId,
-      parentThreadId: sg.parentThreadId,
-      nickname: sg.agentNickname || (sg.threadId ? sg.threadId.slice(0, 8) : 'Agent'),
-      agentPath: sg.agentPath || '',
-      shortPath: (sg.agentPath || '').replace(/^\/root\//, '') || sg.agentNickname || 'subagent',
-      agentRole: sg.agentRole || '',
-      depth: sg.depth || 1,
-      model: sg.model || sg.primary.model || 'Codex',
-      status: sg.status,
-      activePhase: phaseOf(sg.primary),
-      activeToolName: sg.primary.activeTurn ? (sg.primary.lastToolName || '') : '',
-      activeToolLabel: liveToolLabel(sg.primary),
-      waitingForInput: sg.status === 'waiting',
-      contextPercent: sg.contextPercent,
-      contextUsed: sg.primary.contextUsed || 0,
-      contextWindow: sg.primary.contextWindow || 258400,
-      tokens: sg.tokens,
-      billableTokens: sg.billableTokens,
-      cachedTokens: sg.cachedTokens,
-      costUsd: Math.round(sg.costUsd * 1000) / 1000,
-      cacheSavedUsd: Math.round(sg.cacheSavedUsd * 1000) / 1000,
-      cacheHitRate: sg.cacheHitRate || 0,
-      latestCacheRate: sg.latestCacheRate ?? (sg.cacheHitRate || 0),
-      toolCalls: sg.toolCalls,
-      errorCalls: sg.errorCalls,
-      recentTools: sg.recentTools,
-      startedAt: sg.startedAt || 0,
-      updatedAt: sg.updatedAt,
-      durationMs: (sg.startedAt && sg.updatedAt > sg.startedAt) ? (sg.updatedAt - sg.startedAt) : null
-    });
+    const resolveSubagentTaskGoal = sg => {
+      if (!sg?.threadId) return '';
+      const candidateParents = [];
+      if (sg.parentThreadId && groupById.has(sg.parentThreadId)) candidateParents.push(groupById.get(sg.parentThreadId));
+      const rootMain = resolveRootMain(sg);
+      if (rootMain && !candidateParents.includes(rootMain)) candidateParents.push(rootMain);
+      const pathKey = sg.agentPath && AGENT_PATH_TARGET_RE.test(sg.agentPath) ? `path:${sg.agentPath}` : '';
+      const targetKeys = pathKey ? [sg.threadId, pathKey] : [sg.threadId];
+      let best = null;
+      const consider = (goal, ts, seq) => {
+        if (!goal) return;
+        if (!best || isNewerTaskOrder(ts || 0, seq || 0, best.updatedAt || 0, best.seq || 0)) {
+          best = { goal, updatedAt: ts || 0, seq: seq || 0 };
+        }
+      };
+      for (const pg of candidateParents) {
+        for (const p of (pg.parsers || [])) {
+          if (p.subagentTasks && p.subagentTasks.size > 0) {
+            for (const k of targetKeys) {
+              const rec = p.subagentTasks.get(k);
+              if (rec?.goal) consider(rec.goal, rec.updatedAt || 0, rec.seq || 0);
+            }
+          }
+          if (p.pendingAgentCalls && p.pendingAgentCalls.size > 0) {
+            for (const rec of p.pendingAgentCalls.values()) {
+              if (rec?.isFollowup && rec.goal && targetKeys.includes(rec.targetKey)) {
+                consider(rec.goal, rec.callTs || 0, rec.seq || 0);
+              }
+            }
+          }
+        }
+      }
+      return best?.goal || '';
+    };
+    const serializeSubagentItem = sg => {
+      const ep = sg.execPrimary || sg.primary;
+      const startAnchor = sg.turnStartedAt || sg.startedAt || 0;
+      const endAnchor = sg.status === 'completed'
+        ? (sg.completedAt || sg.lastExecEventAt || 0)
+        : sg.status === 'error'
+          ? (sg.failedAt || sg.failureDetail?.eventAt || sg.lastExecEventAt || 0)
+          : sg.status === 'stopped'
+            ? (sg.stoppedAt || sg.lastExecEventAt || 0)
+            : 0;
+      const durationMs = (startAnchor > 0 && endAnchor >= startAnchor)
+        ? (endAnchor - startAnchor)
+        : ((sg.startedAt && sg.updatedAt > sg.startedAt) ? (sg.updatedAt - sg.startedAt) : null);
+      return {
+        threadId: sg.threadId,
+        parentThreadId: sg.parentThreadId,
+        nickname: sg.agentNickname || (sg.threadId ? sg.threadId.slice(0, 8) : 'Agent'),
+        agentPath: sg.agentPath || '',
+        shortPath: (sg.agentPath || '').replace(/^\/root\//, '') || sg.agentNickname || 'subagent',
+        agentRole: sg.agentRole || '',
+        taskGoal: resolveSubagentTaskGoal(sg),
+        depth: sg._treeDepth || sg.depth || 1,
+        model: sg.model || sg.primary.model || 'Codex',
+        status: sg.status,
+        activePhase: sg.activePhase || phaseOf(ep),
+        activeToolName: sg.activeTurn ? (ep?.lastToolName || '') : '',
+        activeToolLabel: sg.activeTurn ? liveToolLabel(ep) : '',
+        waitingForInput: sg.status === 'waiting',
+        turnStartedAt: sg.turnStartedAt ?? null,
+        completedAt: sg.completedAt || 0,
+        stoppedAt: sg.stoppedAt || 0,
+        failedAt: sg.failedAt || 0,
+        statusUpdatedAt: sg.statusUpdatedAt || 0,
+        lastExecEventAt: sg.lastExecEventAt || 0,
+        hasError: sg.status === 'error',
+        isStopped: sg.status === 'stopped',
+        failureDetail: sg.failureDetail ? { ...sg.failureDetail } : null,
+        contextPercent: sg.contextPercent,
+        contextUsed: sg.primary.contextUsed || 0,
+        contextWindow: sg.primary.contextWindow || 258400,
+        tokens: sg.tokens,
+        billableTokens: sg.billableTokens,
+        cachedTokens: sg.cachedTokens,
+        costUsd: Math.round(sg.costUsd * 1000) / 1000,
+        cacheSavedUsd: Math.round(sg.cacheSavedUsd * 1000) / 1000,
+        cacheHitRate: sg.cacheHitRate || 0,
+        latestCacheRate: sg.latestCacheRate ?? (sg.cacheHitRate || 0),
+        toolCalls: sg.toolCalls,
+        errorCalls: sg.errorCalls,
+        recentTools: sg.recentTools,
+        startedAt: sg.startedAt || 0,
+        updatedAt: sg.updatedAt,
+        durationMs
+      };
+    };
+
+    const resolveMainRollup = (g, kids) => {
+      if (g.statusDeferred) {
+        return {
+          effStatus: 'idle',
+          effWaiting: false,
+          statusSource: g,
+          turnStartedAt: null,
+          completedAt: 0,
+          stoppedAt: 0,
+          failedAt: 0,
+          statusUpdatedAt: 0,
+          lastExecEventAt: 0,
+          failureDetail: null,
+          activeSubCount: 0,
+          errSubCount: 0,
+          stoppedSubCount: 0,
+          liveKid: null
+        };
+      }
+      const waitingKids = kids.filter(c => c.status === 'waiting');
+      const runningKids = kids.filter(c => c.status === 'running');
+      const parentExecAt = g.lastExecEventAt || 0;
+      const freshTerminalKids = kids.filter(c =>
+        (c.status === 'error' || c.status === 'stopped' || c.status === 'completed')
+        && (parentExecAt === 0 || (c.lastExecEventAt || 0) > parentExecAt)
+      );
+      const terminalPrio = { error: 3, stopped: 2, completed: 1 };
+      let effStatus = g.status;
+      let statusSource = g;
+      if (g.status === 'waiting' || waitingKids.length > 0) {
+        effStatus = 'waiting';
+        statusSource = g.status === 'waiting' ? g : waitingKids[0];
+      } else if (g.status === 'running' || runningKids.length > 0) {
+        effStatus = 'running';
+        statusSource = g.status === 'running' ? g : runningKids[0];
+      } else if (freshTerminalKids.length > 0) {
+        const picked = freshTerminalKids.slice().sort((a, b) =>
+          ((terminalPrio[b.status] || 0) - (terminalPrio[a.status] || 0))
+          || ((b.lastExecEventAt || 0) - (a.lastExecEventAt || 0))
+          || String(a.threadId || '').localeCompare(String(b.threadId || ''))
+        )[0];
+        effStatus = picked.status;
+        statusSource = picked;
+      }
+      const effWaiting = effStatus === 'waiting';
+      const turnStartedAt = statusSource.turnStartedAt ?? null;
+      const completedAt = effStatus === 'completed'
+        ? (statusSource.completedAt || g.completedAt || 0)
+        : (g.completedAt || 0);
+      const stoppedAt = effStatus === 'stopped'
+        ? (statusSource.stoppedAt || statusSource.lastExecEventAt || 0)
+        : 0;
+      const failedAt = effStatus === 'error'
+        ? (statusSource.failedAt || statusSource.lastExecEventAt || 0)
+        : 0;
+      const statusUpdatedAt = statusSource.statusUpdatedAt || g.statusUpdatedAt || 0;
+      const lastExecEventAt = Math.max(g.lastExecEventAt || 0, statusSource.lastExecEventAt || 0);
+      const failureDetail = effStatus === 'error' && statusSource.failureDetail
+        ? { ...statusSource.failureDetail }
+        : null;
+      return {
+        effStatus,
+        effWaiting,
+        statusSource,
+        turnStartedAt,
+        completedAt,
+        stoppedAt,
+        failedAt,
+        statusUpdatedAt,
+        lastExecEventAt,
+        failureDetail,
+        activeSubCount: waitingKids.length + runningKids.length,
+        errSubCount: kids.filter(c => c.status === 'error').length,
+        stoppedSubCount: kids.filter(c => c.status === 'stopped').length,
+        liveKid: waitingKids[0] || runningKids[0] || null
+      };
+    };
 
     // Build Hierarchical Main Sessions Directory (subagents grouped cleanly under their parent thread)
     const sessionsList = mainGroups.slice(0, 60).map(g => {
       const kids = (g.threadId ? (childrenByRoot.get(g.threadId) || []) : []).slice()
-        .sort((a, b) => (STATUS_PRIO[b.status] - STATUS_PRIO[a.status]) || (b.updatedAt - a.updatedAt));
+        .sort((a, b) => ((DISPLAY_STATUS_PRIO[b.status] || 0) - (DISPLAY_STATUS_PRIO[a.status] || 0)) || (b.updatedAt - a.updatedAt));
       const subTokens = kids.reduce((s, c) => s + c.tokens, 0);
       const subInput = kids.reduce((s, c) => s + (c.inputTokens || 0), 0);
       const subCached = kids.reduce((s, c) => s + (c.cachedTokens || 0), 0);
@@ -3931,21 +5894,13 @@ class CodexDataEngine extends EventEmitter {
       const combCacheRate = combInput > 0 ? Math.round((combCached / combInput) * 1000) / 10 : 0;
       const subCost = kids.reduce((s, c) => s + c.costUsd, 0);
       const subSaved = kids.reduce((s, c) => s + c.cacheSavedUsd, 0);
-      const activeSubCount = kids.filter(c => c.status === 'running' || c.status === 'waiting').length;
-      const waitingSubCount = kids.filter(c => c.status === 'waiting').length;
-      const runningSubCount = kids.filter(c => c.status === 'running').length;
-      const errSubCount = kids.filter(c => c.status === 'error').length;
-      const doneSubCount = kids.filter(c => c.status === 'completed').length;
-      const effWaiting = Boolean(g.status === 'waiting' || waitingSubCount > 0);
-      const effStatus = effWaiting ? 'waiting'
-        : (g.status === 'running' || runningSubCount > 0) ? 'running'
-        : (g.status === 'error' || (g.status === 'idle' && errSubCount > 0)) ? 'error'
-        : (g.status === 'completed' || (g.status === 'idle' && doneSubCount > 0)) ? 'completed'
-        : 'idle';
-      const liveKid = kids.find(c => c.status === 'waiting' || c.status === 'running') || null;
+      const rollup = resolveMainRollup(g, kids);
+      const mainExec = g.execPrimary || g.primary;
+      const liveKidExec = rollup.liveKid ? (rollup.liveKid.execPrimary || rollup.liveKid.primary) : null;
       return {
         threadId: g.threadId,
         title: resolveGroupTitle(g),
+        ...grillDisplay(g),
         folderName: g.folderName || '',
         model: g.model || g.primary.model || 'Codex',
         updatedAt: kids.reduce((mx, c) => Math.max(mx, c.updatedAt || 0), g.updatedAt),
@@ -3962,47 +5917,139 @@ class CodexDataEngine extends EventEmitter {
         turnCount: g.turnCount,
         toolCalls: g.toolCalls,
         subagentCount: kids.length,
-        activeSubagentCount: activeSubCount,
+        activeSubagentCount: rollup.activeSubCount,
+        errorSubagentCount: rollup.errSubCount,
+        stoppedSubagentCount: rollup.stoppedSubCount,
         subagents: kids.slice(0, 20).map(serializeSubagentItem),
-        status: effStatus,
-        completedAt: g.primary.completedAt || 0,
-        activePhase: phaseOf(g.primary),
-        activeToolName: g.primary.activeTurn ? (g.primary.lastToolName || '') : (liveKid?.primary?.lastToolName || ''),
-        activeToolLabel: liveToolLabel(g.primary) || liveToolLabel(liveKid?.primary),
-        activeTurnStartedAt: g.primary.activeTurn ? (g.primary.turnStartAt || g.startedAt || null) : (liveKid?.primary?.turnStartAt || liveKid?.startedAt || null),
-        waitingForInput: effWaiting,
-        hasError: effStatus === 'error'
+        status: rollup.effStatus,
+        ownStatus: g.status,
+        turnStartedAt: rollup.turnStartedAt,
+        completedAt: rollup.completedAt,
+        stoppedAt: rollup.stoppedAt,
+        failedAt: rollup.failedAt,
+        statusUpdatedAt: rollup.statusUpdatedAt,
+        lastExecEventAt: rollup.lastExecEventAt,
+        activePhase: g.activePhase || phaseOf(mainExec),
+        activeToolName: g.activeTurn ? (mainExec?.lastToolName || '') : (liveKidExec?.lastToolName || ''),
+        activeToolLabel: (g.activeTurn ? liveToolLabel(mainExec) : '') || (rollup.liveKid?.activeTurn ? liveToolLabel(liveKidExec) : ''),
+        activeTurnStartedAt: g.activeTurn ? (g.turnStartedAt || mainExec?.turnStartAt || g.startedAt || null) : (rollup.liveKid ? (rollup.liveKid.turnStartedAt || liveKidExec?.turnStartAt || rollup.liveKid.startedAt || null) : null),
+        waitingForInput: rollup.effWaiting,
+        hasError: rollup.effStatus === 'error',
+        isStopped: rollup.effStatus === 'stopped',
+        failureDetail: rollup.failureDetail
       };
     });
 
-    // Build Current Turn Live Steps for In-Conversation & Right Floating Progress Card
-    const activeWaiting = isWaitingEffective(active);
-    const rawTurnSteps = Array.isArray(active?.turnTools) ? active.turnTools.map(x => ({
+    const sessionUpdatedAt = {};
+    for (const g of mainGroups) {
+      if (!g.threadId || !UUID_RE.test(g.threadId)) continue;
+      const kids = childrenByRoot.get(g.threadId) || [];
+      let mx = Number(g.updatedAt) || 0;
+      for (const c of kids) {
+        const cu = Number(c.updatedAt) || 0;
+        if (cu > mx) mx = cu;
+      }
+      if (mx > 0) sessionUpdatedAt[g.threadId] = Math.round(mx);
+    }
+
+    const activeEffectiveState = (() => {
+      if (blankUiSession || !activeGroup) {
+        return {
+          status: 'idle',
+          turnStartedAt: null,
+          completedAt: 0,
+          stoppedAt: 0,
+          failedAt: 0,
+          statusUpdatedAt: 0,
+          lastExecEventAt: 0,
+          hasError: false,
+          isStopped: false,
+          failureDetail: null
+        };
+      }
+      if (soloSubagent) {
+        return {
+          status: activeGroup.status,
+          turnStartedAt: activeGroup.turnStartedAt ?? null,
+          completedAt: activeGroup.completedAt || 0,
+          stoppedAt: activeGroup.stoppedAt || 0,
+          failedAt: activeGroup.failedAt || 0,
+          statusUpdatedAt: activeGroup.statusUpdatedAt || 0,
+          lastExecEventAt: activeGroup.lastExecEventAt || 0,
+          hasError: activeGroup.status === 'error',
+          isStopped: activeGroup.status === 'stopped',
+          failureDetail: activeGroup.failureDetail ? { ...activeGroup.failureDetail } : null
+        };
+      }
+      const r = resolveMainRollup(activeGroup, activeSubagentsRaw);
+      return {
+        status: r.effStatus,
+        turnStartedAt: r.turnStartedAt,
+        completedAt: r.completedAt,
+        stoppedAt: r.stoppedAt,
+        failedAt: r.failedAt,
+        statusUpdatedAt: r.statusUpdatedAt,
+        lastExecEventAt: r.lastExecEventAt,
+        hasError: r.effStatus === 'error',
+        isStopped: r.effStatus === 'stopped',
+        failureDetail: r.failureDetail
+      };
+    })();
+
+    // Build Current Turn Live Steps / Explicit Plan Checklist for In-Conversation & Right Floating Card
+    const activeTurnLive = Boolean(activeGroup?.activeTurn);
+    const activeWaiting = Boolean(activeGroup?.status === 'waiting' || (activeTurnLive && isWaitingEffective(activeExec)));
+    const rawTurnSteps = Array.isArray(activeExec?.turnTools) ? activeExec.turnTools.map(x => ({
       label: x.label, name: x.name, kind: x.kind, status: x.status, durationMs: x.durationMs
     })) : [];
-    const hasActiveToolStep = rawTurnSteps.some(x => x.status === 'active');
-    if (active?.activeTurn && !hasActiveToolStep) {
-      const ph = active.activePhase;
-      rawTurnSteps.push({
-        label: activeWaiting ? '等待操作确认…' : ph === 'generating' ? '正在流式生成回复' : '深度分析与推理规划',
-        name: ph,
-        kind: 'Phase',
-        status: activeWaiting ? 'waiting' : 'active',
+    const ph = activeGroup?.activePhase || activeExec?.activePhase || 'thinking';
+    const phaseAct = activeWaiting ? '等待操作确认…' : ph === 'generating' ? '正在流式生成回复' : '深度分析与推理规划';
+    const liveTool = [...rawTurnSteps].reverse().find(x => x.status === 'active' && x.name !== 'update_plan')
+      || [...rawTurnSteps].reverse().find(x => x.name !== 'update_plan') || null;
+    const liveAction = activeTurnLive ? (liveTool?.status === 'active' ? liveTool.label : phaseAct) : (liveTool?.label || '');
+    const planList = Array.isArray(activeExec?.turnPlan) && activeExec.turnPlan.length
+      ? activeExec.turnPlan.map(x => ({
+        label: x.label, name: 'plan', kind: 'Plan',
+        status: (activeWaiting && x.status === 'active') ? 'waiting' : x.status,
         durationMs: null
-      });
+      }))
+      : null;
+    let stepSource = 'tools';
+    let stepItems = [];
+    if (planList) {
+      stepSource = 'plan';
+      stepItems = planList;
+    } else {
+      const hasActiveToolStep = rawTurnSteps.some(x => x.status === 'active');
+      if (activeTurnLive && !hasActiveToolStep) {
+        rawTurnSteps.push({ label: phaseAct, name: ph, kind: 'Phase', status: activeWaiting ? 'waiting' : 'active', durationMs: null });
+      }
+      stepItems = rawTurnSteps.slice(-6);
     }
-    const stepItems = rawTurnSteps.slice(-6);
     const doneSteps = stepItems.filter(x => x.status === 'done').length;
     const totalSteps = stepItems.length;
+    const hasInFlight = stepItems.some(x => x.status === 'active' || x.status === 'waiting');
     const stepPct = totalSteps > 0
-      ? (active?.activeTurn ? Math.min(95, Math.max(15, Math.round(((doneSteps + 0.5) / totalSteps) * 100))) : 100)
-      : (active?.activeTurn ? 28 : 0);
+      ? (activeTurnLive
+        ? Math.min(95, Math.max(stepSource === 'plan' ? 8 : 15, Math.round(((doneSteps + (hasInFlight ? 0.5 : 0)) / totalSteps) * 100)))
+        : (stepSource === 'plan' ? Math.round((doneSteps / totalSteps) * 100) : 100))
+      : (activeTurnLive ? 28 : 0);
     const turnSteps = {
+      source: stepSource,
+      liveAction,
       items: stepItems,
       doneCount: doneSteps,
       totalCount: totalSteps,
       progressPercent: stepPct,
-      waitingForInput: activeWaiting
+      waitingForInput: activeWaiting,
+      status: activeEffectiveState.status,
+      startedAt: activeEffectiveState.turnStartedAt || 0,
+      turnStartedAt: activeEffectiveState.turnStartedAt,
+      completedAt: activeEffectiveState.completedAt,
+      stoppedAt: activeEffectiveState.stoppedAt,
+      failedAt: activeEffectiveState.failedAt,
+      statusUpdatedAt: activeEffectiveState.statusUpdatedAt,
+      failureDetail: activeEffectiveState.failureDetail ? { ...activeEffectiveState.failureDetail } : null
     };
 
     const ctxWin = active?.contextWindow || 258400;
@@ -4017,8 +6064,9 @@ class CodexDataEngine extends EventEmitter {
     const activeSubItems = activeSubagentsRaw.map(serializeSubagentItem);
     const subRunning = activeSubagentsRaw.filter(g => g.status === 'running').length;
     const subWaiting = activeSubagentsRaw.filter(g => g.status === 'waiting').length;
-    const subErrors = activeSubagentsRaw.filter(g => g.status !== 'running' && g.status !== 'waiting' && (g.status === 'error' || g.errorCalls > 0)).length;
-    const subDone = Math.max(0, activeSubagentsRaw.length - subRunning - subWaiting - subErrors);
+    const subErrors = activeSubagentsRaw.filter(g => g.status === 'error').length;
+    const subStopped = activeSubagentsRaw.filter(g => g.status === 'stopped').length;
+    const subDone = Math.max(0, activeSubagentsRaw.length - subRunning - subWaiting - subErrors - subStopped);
     const subTokSum = activeSubagentsRaw.reduce((s, g) => s + g.tokens, 0);
     const subBillSum = activeSubagentsRaw.reduce((s, g) => s + g.billableTokens, 0);
     const subInputSum = activeSubagentsRaw.reduce((s, g) => s + (g.inputTokens || 0), 0);
@@ -4047,40 +6095,118 @@ class CodexDataEngine extends EventEmitter {
     const sessionCacheRate = sessInputTokens > 0 ? Math.round((sessCachedTokens / sessInputTokens) * 1000) / 10 : 0;
     const latestCacheRate = activeGroup ? (activeGroup.latestCacheRate ?? mainCacheRate) : 0;
 
-    const gitInfo = (!blankUiSession && activeGroup?.cwd)
-      ? readGitStatusCached(activeGroup.cwd, this.gitCache, this.gitInFlight, () => {
+    const gitCwd = isNewChat ? this.newProjectCwd(override?.project) : (!blankUiSession && activeGroup?.cwd);
+    const gitInfo = gitCwd
+      ? readGitStatusCached(gitCwd, this.gitCache, this.gitInFlight, () => {
           if (!this.stopped) this.emit('update', this.snapshot());
         })
       : null;
 
-    // Cross-session parallel background tasks (other main sessions running/waiting/errored/recently completed)
+    // Cross-session parallel background tasks (other main sessions running/waiting/errored/stopped/recently completed)
     const activeMainId = activeMainGroup?.threadId || activeGroup?.threadId || null;
-    const bgPrio = { waiting: 4, running: 3, error: 2, completed: 1, idle: 0 };
-    const bgItems = sessionsList
-      .filter(it => it.threadId && it.threadId !== activeMainId && (it.status === 'waiting' || it.status === 'running' || it.status === 'error' || it.status === 'completed'))
-      .sort((a, b) => (bgPrio[b.status] - bgPrio[a.status]) || ((b.updatedAt || 0) - (a.updatedAt || 0)))
-      .slice(0, 8)
-      .map(it => ({
-        threadId: it.threadId,
-        title: it.title,
-        folderName: it.folderName || '',
-        status: it.status,
-        activePhase: it.activePhase || 'idle',
-        activeToolName: it.activeToolName || '',
-        activeToolLabel: it.activeToolLabel || '',
-        waitingForInput: Boolean(it.waitingForInput),
-        activeSubagentCount: it.activeSubagentCount || 0,
-        activeTurnStartedAt: it.activeTurnStartedAt || null,
-        updatedAt: it.updatedAt || 0
-      }));
-    const backgroundTasks = {
-      runningCount: bgItems.filter(x => x.status === 'running').length,
-      waitingCount: bgItems.filter(x => x.status === 'waiting').length,
-      errorCount: bgItems.filter(x => x.status === 'error').length,
-      completedCount: bgItems.filter(x => x.status === 'completed').length,
-      liveCount: bgItems.filter(x => x.status === 'running' || x.status === 'waiting').length,
-      items: bgItems
+    const bgPrio = { waiting: 5, running: 4, error: 3, completed: 2, stopped: 1, idle: 0 };
+    const buildBackgroundTasksFor = excludeMainId => {
+      const items = sessionsList
+        .filter(it => it.threadId && it.threadId !== excludeMainId && (it.status === 'waiting' || it.status === 'running' || it.status === 'error' || it.status === 'stopped' || it.status === 'completed'))
+        .sort((a, b) => (bgPrio[b.status] - bgPrio[a.status]) || ((b.updatedAt || 0) - (a.updatedAt || 0)))
+        .slice(0, 8)
+        .map(it => ({
+          threadId: it.threadId,
+          title: it.title,
+          folderName: it.folderName || '',
+          status: it.status,
+          turnStartedAt: it.turnStartedAt ?? null,
+          completedAt: it.completedAt || 0,
+          stoppedAt: it.stoppedAt || 0,
+          failedAt: it.failedAt || 0,
+          statusUpdatedAt: it.statusUpdatedAt || 0,
+          lastExecEventAt: it.lastExecEventAt || 0,
+          hasError: it.status === 'error',
+          isStopped: it.status === 'stopped',
+          failureDetail: it.failureDetail ? { ...it.failureDetail } : null,
+          activePhase: it.activePhase || 'idle',
+          activeToolName: it.activeToolName || '',
+          activeToolLabel: it.activeToolLabel || '',
+          waitingForInput: Boolean(it.waitingForInput),
+          activeSubagentCount: it.activeSubagentCount || 0,
+          activeTurnStartedAt: it.activeTurnStartedAt || null,
+          updatedAt: it.updatedAt || 0
+        }));
+      return {
+        runningCount: items.filter(x => x.status === 'running').length,
+        waitingCount: items.filter(x => x.status === 'waiting').length,
+        errorCount: items.filter(x => x.status === 'error').length,
+        stoppedCount: items.filter(x => x.status === 'stopped').length,
+        completedCount: items.filter(x => x.status === 'completed').length,
+        liveCount: items.filter(x => x.status === 'running' || x.status === 'waiting').length,
+        items
+      };
     };
+    const backgroundTasks = buildBackgroundTasksFor(activeMainId);
+
+    // Lightweight visible-UI context emitted ONLY when stats lock targets a different conversation than the visible window (no recursive snapshot)
+    const uiContext = (() => {
+      if (!effectiveLockedId) return null;
+      const hasExplicitUi = hasOverride && ('uiThreadId' in override || 'uiIsNewChat' in override);
+      const uiTidRaw = hasExplicitUi
+        ? (typeof override.uiThreadId === 'string' && UUID_RE.test(override.uiThreadId) ? override.uiThreadId : null)
+        : (!overrideIsolated && this.uiThreadId && UUID_RE.test(this.uiThreadId) ? this.uiThreadId : null);
+      const uiNew = hasExplicitUi
+        ? Boolean(override.uiIsNewChat && !uiTidRaw)
+        : (!overrideIsolated && Boolean(this.uiIsNewChat && !uiTidRaw));
+      if (!uiNew && !uiTidRaw) return null;
+      const uiTitleOverride = hasExplicitUi && typeof override.uiTitle === 'string' ? override.uiTitle.trim() : '';
+      let uiMainGrp = null;
+      if (!uiNew && uiTidRaw) {
+        const hit = mainGroups.find(g => g.threadId === uiTidRaw) || groupById.get(uiTidRaw) || null;
+        uiMainGrp = hit ? (hit.isSubagent ? resolveRootMain(hit) : hit) : null;
+      }
+      const uiMainId = uiNew ? null : (uiMainGrp?.threadId || uiTidRaw || null);
+      if (!uiNew && ((uiTidRaw && uiTidRaw === effectiveLockedId) || (uiMainId && uiMainId === (activeGroup?.threadId || activeMainId)))) return null;
+      const uiBlank = Boolean(uiNew || !uiMainGrp);
+      const uiTitle = uiBlank ? (uiTitleOverride || (uiNew ? '新对话' : '同步当前对话')) : resolveGroupTitle(uiMainGrp);
+      const uiSubsRaw = (!uiBlank && uiMainGrp?.threadId)
+        ? orderSubagentTree(uiMainGrp.threadId, (childrenByRoot.get(uiMainGrp.threadId) || []).slice())
+        : [];
+      const uiSubItems = uiBlank ? [] : uiSubsRaw.map(serializeSubagentItem);
+      const uRun = uiSubsRaw.filter(g => g.status === 'running').length;
+      const uWait = uiSubsRaw.filter(g => g.status === 'waiting').length;
+      const uErr = uiSubsRaw.filter(g => g.status === 'error').length;
+      const uStop = uiSubsRaw.filter(g => g.status === 'stopped').length;
+      const uDone = Math.max(0, uiSubsRaw.length - uRun - uWait - uErr - uStop);
+      const uTok = uiSubsRaw.reduce((a, g) => a + g.tokens, 0);
+      const uBill = uiSubsRaw.reduce((a, g) => a + g.billableTokens, 0);
+      const uIn = uiSubsRaw.reduce((a, g) => a + (g.inputTokens || 0), 0);
+      const uCch = uiSubsRaw.reduce((a, g) => a + (g.cachedTokens || 0), 0);
+      const uCost = uiSubsRaw.reduce((a, g) => a + g.costUsd, 0);
+      const uSav = uiSubsRaw.reduce((a, g) => a + g.cacheSavedUsd, 0);
+      return {
+        threadId: uiMainId,
+        isNewChat: uiNew,
+        title: uiTitle,
+        compactSignal: uiBlank ? null : cloneCompactSignal(uiMainGrp?.compactSignal),
+        subagents: {
+          parentThreadId: uiMainId,
+          parentTitle: uiTitle,
+          lockedSubagentId: null,
+          totalCount: uiBlank ? 0 : uiSubsRaw.length,
+          runningCount: uiBlank ? 0 : uRun,
+          waitingCount: uiBlank ? 0 : uWait,
+          errorCount: uiBlank ? 0 : uErr,
+          stoppedCount: uiBlank ? 0 : uStop,
+          doneCount: uiBlank ? 0 : uDone,
+          mainTokens: uiBlank ? 0 : (uiMainGrp?.tokens || 0),
+          mainCostUsd: uiBlank ? 0 : Math.round((uiMainGrp?.costUsd || 0) * 1000) / 1000,
+          totalTokens: uiBlank ? 0 : uTok,
+          billableTokens: uiBlank ? 0 : uBill,
+          totalCostUsd: uiBlank ? 0 : Math.round(uCost * 1000) / 1000,
+          cacheSavedUsd: uiBlank ? 0 : Math.round(uSav * 1000) / 1000,
+          cacheHitRate: (!uiBlank && uIn > 0) ? Math.round((uCch / uIn) * 1000) / 10 : 0,
+          items: uiSubItems.slice(0, 48)
+        },
+        backgroundTasks: buildBackgroundTasksFor(uiMainId)
+      };
+    })();
 
     // Scope-invariant global career telemetry for companion progression & monotonic honors
     let careerActiveDays = 0;
@@ -4167,6 +6293,16 @@ class CodexDataEngine extends EventEmitter {
       const sg = groupById.get(sideTidRaw) || null;
       if (sg && sg.primary) {
         const sp = sg.primary;
+        const sExec = sg.execPrimary || sp;
+        const sKids = (!sg.isSubagent && sg.threadId) ? (childrenByRoot.get(sg.threadId) || []) : [];
+        const sRollup = !sg.isSubagent ? resolveMainRollup(sg, sKids) : null;
+        const sStatus = sRollup ? sRollup.effStatus : sg.status;
+        const sTurnStartedAt = sRollup ? sRollup.turnStartedAt : (sg.turnStartedAt ?? null);
+        const sCompletedAt = sRollup ? sRollup.completedAt : (sg.completedAt || 0);
+        const sStoppedAt = sRollup ? sRollup.stoppedAt : (sg.stoppedAt || 0);
+        const sFailedAt = sRollup ? sRollup.failedAt : (sg.failedAt || 0);
+        const sStatusUpdatedAt = sRollup ? sRollup.statusUpdatedAt : (sg.statusUpdatedAt || 0);
+        const sFailureDetail = sRollup ? sRollup.failureDetail : (sg.failureDetail ? { ...sg.failureDetail } : null);
         const sCtxWin = sp.contextWindow || 258400;
         const sCtxUsed = sp.contextUsed || 0;
         const sCtxPct = sCtxWin > 0 ? Math.min(100, Math.round((sCtxUsed / sCtxWin) * 1000) / 10) : 0;
@@ -4186,9 +6322,18 @@ class CodexDataEngine extends EventEmitter {
           cacheHitRate: sCacheRate,
           speed: sSpeed,
           speedStatus: speedStatus(sSpeed),
-          activePhase: phaseOf(sp),
-          activeTurn: Boolean(sp.activeTurn),
-          waitingForInput: Boolean(sp.activeTurn && sp.waitingForInput),
+          status: sStatus,
+          turnStartedAt: sTurnStartedAt,
+          completedAt: sCompletedAt,
+          stoppedAt: sStoppedAt,
+          failedAt: sFailedAt,
+          statusUpdatedAt: sStatusUpdatedAt,
+          hasError: sStatus === 'error',
+          isStopped: sStatus === 'stopped',
+          failureDetail: sFailureDetail,
+          activePhase: sg.activePhase || phaseOf(sExec),
+          activeTurn: Boolean(sg.activeTurn),
+          waitingForInput: Boolean(sStatus === 'waiting' || (sg.activeTurn && isWaitingEffective(sExec))),
           errorCount: sg.errorCalls || 0,
           updatedAt: sg.updatedAt || 0
         };
@@ -4225,6 +6370,7 @@ class CodexDataEngine extends EventEmitter {
         agentNickname: blankUiSession ? '' : (activeGroup?.agentNickname || ''),
         agentPath: blankUiSession ? '' : (activeGroup?.agentPath || ''),
         title: sessionTitle,
+        ...(!blankUiSession && grillDisplay(activeGroup)),
         folderName: blankUiSession ? '' : (activeGroup?.folderName || ''),
         model: fallbackModel,
         totalTokens: blankUiSession ? 0 : sessTotalTokens,
@@ -4239,15 +6385,26 @@ class CodexDataEngine extends EventEmitter {
         subagentCount: (!blankUiSession && includeSubs) ? activeSubagentsRaw.length : 0,
         activeSubagentCount: (!blankUiSession && includeSubs) ? (subRunning + subWaiting) : 0,
         compactions: blankUiSession ? 0 : (activeGroup?.compactions || 0),
-        activeTurn: blankUiSession ? false : Boolean(active?.activeTurn),
-        activeTurnStartedAt: blankUiSession ? null : (active?.turnStartAt || null),
-        activePhase: blankUiSession ? 'idle' : phaseOf(active),
+        compactSignal: blankUiSession ? null : cloneCompactSignal(activeGroup?.compactSignal),
+        status: activeEffectiveState.status,
+        turnStartedAt: activeEffectiveState.turnStartedAt,
+        completedAt: activeEffectiveState.completedAt,
+        stoppedAt: activeEffectiveState.stoppedAt,
+        failedAt: activeEffectiveState.failedAt,
+        statusUpdatedAt: activeEffectiveState.statusUpdatedAt,
+        lastExecEventAt: activeEffectiveState.lastExecEventAt,
+        hasError: activeEffectiveState.hasError,
+        isStopped: activeEffectiveState.isStopped,
+        failureDetail: activeEffectiveState.failureDetail,
+        activeTurn: blankUiSession ? false : activeTurnLive,
+        activeTurnStartedAt: blankUiSession ? null : (activeEffectiveState.turnStartedAt || activeExec?.turnStartAt || null),
+        activePhase: blankUiSession ? 'idle' : (activeGroup?.activePhase || phaseOf(activeExec)),
         waitingForInput: blankUiSession ? false : activeWaiting,
-        turnSteps: blankUiSession ? { items: [], doneCount: 0, totalCount: 0, progressPercent: 0, waitingForInput: false } : turnSteps,
-        runningToolsCount: blankUiSession ? 0 : (active?.runningTools?.size || 0),
-        toolKind: blankUiSession ? null : (active?.lastToolKind || null),
-        activeToolName: blankUiSession ? null : (active?.lastToolName || null),
-        activeToolLabel: blankUiSession ? '' : liveToolLabel(active),
+        turnSteps: blankUiSession ? { items: [], doneCount: 0, totalCount: 0, progressPercent: 0, waitingForInput: false, status: 'idle', startedAt: 0, turnStartedAt: null, completedAt: 0, stoppedAt: 0, failedAt: 0, statusUpdatedAt: 0, failureDetail: null } : turnSteps,
+        runningToolsCount: blankUiSession ? 0 : (activeTurnLive ? (activeExec?.runningTools?.size || 0) : 0),
+        toolKind: blankUiSession ? null : (activeExec?.lastToolKind || null),
+        activeToolName: blankUiSession ? null : (activeTurnLive ? (activeExec?.lastToolName || null) : null),
+        activeToolLabel: blankUiSession ? '' : (activeTurnLive ? liveToolLabel(activeExec) : ''),
         contextUsed: blankUiSession ? 0 : ctxUsed,
         contextWindow: blankUiSession ? 258400 : ctxWin,
         contextPercent: blankUiSession ? 0 : ctxPct,
@@ -4275,6 +6432,7 @@ class CodexDataEngine extends EventEmitter {
         runningCount: blankUiSession ? 0 : subRunning,
         waitingCount: blankUiSession ? 0 : subWaiting,
         errorCount: blankUiSession ? 0 : subErrors,
+        stoppedCount: blankUiSession ? 0 : subStopped,
         doneCount: blankUiSession ? 0 : subDone,
         mainTokens: blankUiSession ? 0 : (activeMainGroup?.tokens || 0),
         mainCostUsd: blankUiSession ? 0 : Math.round((activeMainGroup?.costUsd || 0) * 1000) / 1000,
@@ -4286,6 +6444,7 @@ class CodexDataEngine extends EventEmitter {
         items: blankUiSession ? [] : activeSubItems.slice(0, 48)
       },
       backgroundTasks,
+      ...(uiContext ? { uiContext } : {}),
       career,
       quota: activeQuota,
       tiboReset: this.tiboReset,
@@ -4311,7 +6470,8 @@ class CodexDataEngine extends EventEmitter {
           slow: slowHotspots
         }
       },
-      sessionsList
+      sessionsList,
+      sessionUpdatedAt
     };
   }
 
@@ -4321,6 +6481,17 @@ class CodexDataEngine extends EventEmitter {
       if (p.threadId === threadId) return true;
     }
     return false;
+  }
+
+  // Only resolve unique names among known main workspaces. Never accept a path
+  // supplied by a webview or guess from the most recently opened conversation.
+  newProjectCwd(project) {
+    if (!project || typeof project !== 'string') return '';
+    const matches = new Set();
+    for (const p of this.parsers.values()) {
+      if (p.cwd && !p.isSubagent && !p.parentThreadId && path.basename(p.cwd) === project) matches.add(p.cwd);
+    }
+    return matches.size === 1 ? [...matches][0] : '';
   }
 
   resolveActiveCwd(overrideThreadId = null) {
@@ -4333,7 +6504,7 @@ class CodexDataEngine extends EventEmitter {
         const hit = allP.find(p => p.threadId === lockTid && p.cwd);
         return hit?.cwd || '';
       }
-      if (overrideThreadId.isNewChat) return '';
+      if (overrideThreadId.isNewChat) return this.newProjectCwd(overrideThreadId.project);
       if (typeof overrideThreadId.threadId === 'string' && UUID_RE.test(overrideThreadId.threadId)) {
         const tid = overrideThreadId.threadId;
         const allP = [...this.parsers.values()].sort((a, b) => (b.updatedAt || b.mtimeMs) - (a.updatedAt || a.mtimeMs));
@@ -4529,6 +6700,9 @@ module.exports = {
   CodexDataEngine,
   SessionFileParser,
   SESSION_CACHE_VERSION,
+  classifyExecAbortOrError,
+  sanitizeFailureReason,
+  sanitizeTaskGoal,
   discoverJsonl,
   readOfficialQuota,
   canonicalRepoKey,

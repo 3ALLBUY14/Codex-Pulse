@@ -572,7 +572,19 @@ async function main() {
     };
   }
 
-  const buildTargetSnap = (tid, _entry) => enrichSnapshot(engine.snapshot(injector.getTargetQueryContext(tid)));
+  // A pin is a second statistics readout, never the source of foreground actions.
+  const buildTargetSnap = tid => {
+    const ctx = injector.getTargetQueryContext(tid);
+    const view = injector.getTargetVisibleContext(tid);
+    const snap = enrichSnapshot(engine.snapshot(view));
+    snap.uiSelection = view?.isNewChat ? 'new:' + (view.project || '') : view?.threadId || '';
+    if (ctx?.lockedThreadId) {
+      const pinned = engine.snapshot(ctx).session;
+      const { title, totalTokens, costUsd, contextPercent, sessionCacheRate, speed } = pinned;
+      snap.fixedStats = { threadId:ctx.lockedThreadId, title, totalTokens, costUsd, contextPercent, sessionCacheRate, speed };
+    } else snap.fixedStats = null;
+    return snap;
+  };
   injector.setSnapshotBuilder(buildTargetSnap);
   engine.on('update', () => injector.pushSnapshot(buildTargetSnap));
   injector.on('command', (cmd, targetId) => {
@@ -592,19 +604,19 @@ async function main() {
       engine.setScope(cmd.scope);
       injector.pushSnapshot(buildTargetSnap, true);
     } else if (cmd?.type === 'setUiThread') {
-      injector.setTargetUiThread(targetId, { threadId: cmd.threadId || null, isNewChat: Boolean(cmd.isNewChat), title: cmd.title || '' }, { releaseLock: true });
+      injector.setTargetUiThread(targetId, { threadId: cmd.threadId || null, isNewChat: Boolean(cmd.isNewChat), title: cmd.title || '', project: cmd.project }, { releaseLock: false });
       const entry = injector.sessions.get(targetId);
-      const snap = enrichSnapshot(engine.snapshot(injector.getTargetQueryContext(targetId)));
+      const snap = buildTargetSnap(targetId);
       injector.pushSnapshotTo(targetId, snap, Boolean(entry?.drawerOpen));
     } else if (cmd?.type === 'setSideThread') {
       if (injector.setTargetSideThread(targetId, cmd.threadId || null)) {
-        const snap = enrichSnapshot(engine.snapshot(injector.getTargetQueryContext(targetId)));
+        const snap = buildTargetSnap(targetId);
         injector.pushSnapshotTo(targetId, snap, false);
       }
       if (cmd.threadId && !engine.hasParserForThread(cmd.threadId)) void engine.scan(false);
     } else if (cmd?.type === 'lockSession') {
       injector.setTargetLockedThread(targetId, cmd.threadId || null);
-      const snap = enrichSnapshot(engine.snapshot(injector.getTargetQueryContext(targetId)));
+      const snap = buildTargetSnap(targetId);
       injector.pushSnapshotTo(targetId, snap, true);
     } else if (cmd?.type === 'setDrawerOpen') injector.setTargetDrawerOpen(targetId, Boolean(cmd.open));
     else if (cmd?.type === 'notify') pushAlert(cmd);
@@ -614,7 +626,7 @@ async function main() {
         if (saved) injector.broadcastEvent({ type: 'hostPrefs', data: saved }, targetId);
       }
     } else if (cmd?.type === 'getGitDiff') {
-      const ctx = injector.getTargetQueryContext(targetId);
+      const ctx = injector.getTargetVisibleContext(targetId);
       const reqTid = ctx?.lockedThreadId || ctx?.threadId || '';
       void Promise.resolve(engine.getActiveGitDiff(ctx)).then(res => {
         if (!isSameWindowSession()) return;
@@ -624,7 +636,7 @@ async function main() {
         injector.pushEventTo(targetId, { type: 'gitDiff', reqId: cmd.reqId || '', threadId: reqTid, ok: false, cwd: '', files: [], totalAdd: 0, totalDel: 0, branch: '' });
       });
     } else if (cmd?.type === 'getFileDiff') {
-      const ctx = injector.getTargetQueryContext(targetId);
+      const ctx = injector.getTargetVisibleContext(targetId);
       const reqTid = ctx?.lockedThreadId || ctx?.threadId || '';
       const fn = typeof engine.getActiveFileDiff === 'function'
         ? engine.getActiveFileDiff(cmd.path || '', ctx)
@@ -693,7 +705,7 @@ async function main() {
     });
     hydrateTargetPrefs(info.targetId);
     const entry = info.targetId ? injector.sessions.get(info.targetId) : null;
-    const snap = enrichSnapshot(engine.snapshot(info.targetId ? injector.getTargetQueryContext(info.targetId) : null));
+    const snap = buildTargetSnap(info.targetId);
     if (info.targetId) injector.pushSnapshotTo(info.targetId, snap, Boolean(entry?.drawerOpen));
     else injector.pushSnapshot(buildTargetSnap, true);
   });
@@ -753,7 +765,7 @@ async function main() {
     if (url.pathname === '/status') {
       await refreshHostState(false);
       const priId = injector.primaryInfo?.targetId || null;
-      const snap = engine.snapshot(priId ? injector.getTargetQueryContext(priId) : null);
+      const snap = engine.snapshot(priId ? injector.getTargetVisibleContext(priId) : null);
       const wins = Array.isArray(snap.quota?.windows) ? snap.quota.windows : [];
       const q0 = wins[0] || null;
       const w5 = wins.find(w => w.minutes && w.minutes <= 360) || null;

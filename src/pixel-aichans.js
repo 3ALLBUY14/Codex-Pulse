@@ -1135,13 +1135,13 @@
           : (showTps
             ? `${Math.min(999, Math.round(env.speedTps))}t`
             : `${Math.min(100, Math.round(env.contextPct || 0))}%`);
-        const col = (!showTps && env.ctxHigh) ? pal.amber : pal.screenPx;
+        const col = pal.screenPx;
         drawPixelText(ctx, label, scx, scy - 1.5 * s, fp, col);
         const barFill = !hasCtx ? 0 : (showTps ? Math.min(1, (env.speedTps || 0) / 100) : Math.min(1, (env.contextPct || 0) / 100));
         ctx.fillStyle = 'rgba(255,255,255,0.16)';
         ctx.fillRect(sx + 3 * s, sy + sh - 3.5 * s, sw - 6 * s, 1.5 * s);
         if (barFill > 0) {
-          ctx.fillStyle = (!showTps && env.ctxCritical) ? pal.err : (showTps ? pal.accent : (env.ctxHigh ? pal.amber : pal.screenPx));
+          ctx.fillStyle = showTps ? pal.accent : pal.screenPx;
           ctx.fillRect(sx + 3 * s, sy + sh - 3.5 * s, Math.max(2, Math.round((sw - 6 * s) * barFill)), 1.5 * s);
         }
       }
