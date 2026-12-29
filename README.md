@@ -3,8 +3,8 @@
 <p align="center">Codex 桌面插件 · 任务进度、额度提醒与引用追问</p>
 
 <p align="center">
-  <strong><a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.4/Codex-Pulse-v1.0.4-win-x64.zip">下载 Windows x64 安装包 · V1.0.4</a></strong><br>
-  <a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.4/Codex-Pulse-V1-guide.html">图文指南</a>
+  <strong><a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.5/Codex-Pulse-v1.0.5-win-x64.zip">下载 Windows x64 安装包 · V1.0.5</a></strong><br>
+  <a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.5/Codex-Pulse-V1-guide.html">图文指南</a>
   &nbsp; · &nbsp; <a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/latest">版本更新</a>
   &nbsp; · &nbsp; <a href="https://github.com/3ALLBUY14/Codex-Pulse/issues/new/choose">反馈问题</a>
 </p>

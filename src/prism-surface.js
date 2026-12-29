@@ -2232,7 +2232,7 @@
           html[data-pulse-tint-morph="1"] .rounded-s-xl-base.bg-surface,
           html[data-pulse-tint-morph="1"] .shell-debug-panel-margins::before,
           html[data-pulse-tint-morph="1"] .shell-debug-panel-margins::after,
-          html[data-pulse-tint-morph="1"] #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"]::after,
+          html[data-pulse-tint-morph="1"] #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"]::before,
           html[data-pulse-tint-morph="1"] [data-pulse-top-bar="1"],
           html[data-pulse-tint-morph="1"] [data-pulse-composer="true"],
           html[data-pulse-tint-morph="1"] [data-pulse-side-chat="1"],
@@ -3289,7 +3289,9 @@
           box-shadow: none !important;
           color: ${isNative ? 'inherit' : p.fg} !important;
         }
-        #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"]::after {
+        /* Electron processes drag regions in layout order. Paint the glass before
+           the no-drag buttons so it cannot turn them back into a caption. */
+        #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"]::before {
           content: '' !important;
           position: absolute !important;
           inset: 0 !important;
@@ -3321,7 +3323,7 @@
           border-radius: inherit;
         }
         html[data-pulse-side-open="1"]:not([data-pulse-focus]) [data-pulse-top-bar="1"] { border-top-left-radius: var(--cp-corner) !important }
-        html[data-pulse-dot-view] #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"]::after,
+        html[data-pulse-dot-view] #root .shell-debug-panel-margins > [class*="--app-shell-application-menu-height"]::before,
         html[data-pulse-dot-view] [data-app-shell-titlebar] {
           background: transparent !important;
           background-image: none !important;
