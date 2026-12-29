@@ -2704,6 +2704,7 @@
             </div>
           </div>
           <div class="pm-quota-stack">
+            ${tel.quotaError ? `<p role="status" class="pm-empty">${esc(window.__CodexPulseOptics.quotaNotice(tel.quotaError, qWins.length, tel.quota?.source))}</p>` : ''}
             ${resetCreditBannerHtml}
             ${qWins.length ? `<div class="pm-qpred-list">${qWins.map(w => {
               const meta = describeWindowMeta ? describeWindowMeta(w) : { fullLabel: w.label || '配额窗口', isShort: w.minutes && w.minutes <= 360 };
@@ -2745,7 +2746,7 @@
                 </div>
                 ${insight ? `<div class="pm-rpred-verdict">${esc(insight)}</div>` : ''}
               </div>`;
-            }).join('')}</div>` : '<p class="pm-empty">当前暂无有效限额窗口（待同步），点击「刷新」拉取官方实时限额池。</p>'}
+            }).join('')}</div>` : tel.quotaError ? '' : '<p class="pm-empty">当前暂无有效限额窗口（待同步），点击「刷新」拉取官方实时限额池。</p>'}
             ${extraPoolsHtml}
             <div class="pm-qwarn-row">
               <span>剩余额度低于此值时提醒</span>

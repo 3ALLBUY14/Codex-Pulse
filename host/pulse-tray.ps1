@@ -1566,7 +1566,7 @@ function Invoke-SmoothRelaunchCodex([System.Windows.Forms.NotifyIcon]$notifyIcon
     $dlg.RestartStep('准备重启', '正在确认官方启动入口和原窗口。', '取消可停止后续操作', '准备中…', $true)
     Initialize-PulseActivation
     $appId = Get-PulseCodexAppId
-    if (-not $appId) { throw '找不到官方启动入口，请检查 Microsoft Store 版 Codex。' }
+    if (-not $appId) { throw '找不到官方启动入口，请检查 Codex 桌面版是否已安装并注册。' }
     if ($AfterUpdate) {
       $current = @(Get-VerifiedCodexDesktopProcesses | Where-Object IsBrowserMain)
       if ($current.Count -ne 1 -or -not $current[0].HasMainWindow -or
@@ -1786,7 +1786,7 @@ function Open-PulseDesktop {
       Start-PulseDesktopClient | Out-Null
     } catch {
       $shell = New-Object -ComObject WScript.Shell
-      [void]$shell.Popup('未能启动官方 Codex，请检查 Microsoft Store 版客户端。Pulse 将继续在托盘待机。', 8, 'Codex Pulse', 48)
+      [void]$shell.Popup('未能启动官方 Codex，请检查 Codex 桌面版是否已安装并注册。Pulse 将继续在托盘待机。', 8, 'Codex Pulse', 48)
     }
   }
 }

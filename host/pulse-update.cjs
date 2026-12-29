@@ -168,7 +168,9 @@ function createUpdates(dir, notify, adapters = {}) {
     }
     switchedAt = 0;
     busy = false;
-    message = ({ok:'更新完成', rollback:'升级失败，已恢复上一版', failed:'升级未完成，请检查原安装目录'})[r.status] || '';
+    message = r.status === 'rollback' && r.reason === 'shortcut'
+      ? '已保留原版。请确认桌面快捷方式可写后重试'
+      : ({ok:'更新完成', rollback:'升级失败，已恢复上一版', failed:'升级未完成，请检查原安装目录'})[r.status] || '';
     notify();
   }
   function snapshot() {

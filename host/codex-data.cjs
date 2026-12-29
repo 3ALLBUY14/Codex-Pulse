@@ -3042,51 +3042,123 @@ async function discoverJsonl(roots, maxFiles = 2048) {
   return withMtime.slice(0, maxFiles).map(x => x.f);
 }
 
-async function findCodexExe() {
-  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (!path.isAbsolute(dir)) continue;
-    const candidate = path.join(dir, 'codex.exe');
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  if (process.platform !== 'win32') return null;
-  try {
-    const { stdout } = await promisify(execFile)(
-      path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-      ['-NoProfile', '-NonInteractive', '-Command', 'Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1 -ExpandProperty InstallLocation'],
-      { windowsHide: true, timeout: 5000, maxBuffer: 8192 }
-    );
-    const loc = stdout.trim();
-    const exe = path.join(loc, 'app', 'resources', 'codex.exe');
-    return loc && fs.existsSync(exe) ? exe : null;
-  } catch {
-    return null;
-  }
+function quotaAccessDenied(error) {
+  return error?.code === 'EPERM' || error?.code === 'EACCES';
 }
 
-async function readOfficialQuota(timeoutMs = 15000) {
-  const exe = await findCodexExe();
-  if (!exe) return null;
-  return new Promise(resolve => {
-    let settled = false;
+const quotaShell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+async function findBundledCli() {
+  if (process.platform !== 'win32') return null;
+  try {
+    // Store and offline MSIX installations have the same package identity.
+    const { stdout } = await promisify(execFile)(quotaShell,
+      ['-NoProfile', '-NonInteractive', '-Command', '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1 -ExpandProperty InstallLocation'],
+      { windowsHide: true, timeout: 5000, maxBuffer: 8192 });
+    const dir = stdout.trim();
+    if (path.isAbsolute(dir)) {
+      const exe = path.join(dir, 'app', 'resources', 'codex.exe');
+      if (fs.statSync(exe, { throwIfNoEntry: false })?.isFile()) return exe;
+    }
+  } catch (error) {
+    if (quotaAccessDenied(error)) throw error;
+  }
+  return null;
+}
+
+async function findStandaloneCli() {
+  if (process.platform === 'win32') {
+    const { stdout } = await promisify(execFile)(quotaShell,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'desktop-shortcut.ps1'), '-ResolveQuotaCli'],
+      { windowsHide: true, timeout: 8000, maxBuffer: 8192 });
+    const file = stdout.trim();
+    return /^[a-z]:\\/i.test(file) && !/[\r\n]/.test(file) && path.basename(file).toLowerCase() === 'codex.exe' &&
+      fs.statSync(file, { throwIfNoEntry: false })?.isFile() ? file : null;
+  }
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    const file = path.join(dir, 'codex.exe');
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
+}
+
+// The standalone reader keeps its null-on-failure contract. The engine also
+// needs the error code to distinguish blocked launches from missing samples.
+async function readOfficialQuota(timeoutMs) {
+  try { return await queryOfficialQuota(timeoutMs); } catch { return null; }
+}
+
+async function queryOfficialQuota(timeoutMs = 15000, engine = null) {
+  let bundled, denied;
+  try {
+    bundled = await findBundledCli();
+  } catch (error) {
+    if (!quotaAccessDenied(error)) throw error;
+    denied = error;
+  }
+  for (const source of ['bundled', 'standalone']) {
+    if (engine?.stopped) return null;
+    let exe;
+    try {
+      exe = source === 'bundled' ? bundled : await findStandaloneCli();
+    } catch (error) {
+      throw denied || error;
+    }
+    if (!exe || (source === 'standalone' && exe.toLowerCase() === bundled?.toLowerCase())) continue;
+    // A missing balance or a request timeout is not a launch failure. Never
+    // switch tools in response to an account error or a real zero balance.
+    for (let attempt = 0; ; attempt++) {
+      if (engine?.stopped) return null;
+      try {
+        return await requestQuota(exe, timeoutMs);
+      } catch (error) {
+        if (!quotaAccessDenied(error)) throw error;
+        const retry = !denied && !attempt && engine && engine.quotaError !== 'denied';
+        denied = error;
+        if (!retry) break;
+        await new Promise(resolve => setTimeout(resolve, 700));
+      }
+    }
+  }
+  if (denied) throw denied;
+  return null;
+}
+
+function requestQuota(exe, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false, rl;
     const child = spawn(exe, ['app-server'], { cwd: os.homedir(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     const timer = setTimeout(() => done(null), timeoutMs);
-    function done(result) {
+    function done(result, error) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      rl.close();
-      try { child.stdin.destroy(); child.kill(); } catch {}
-      resolve(result);
+      rl?.close();
+      child.stdin?.destroy();
+      try { child.kill(); } catch {}
+      if (error) reject(error);
+      else resolve(result);
     }
-    const send = obj => { try { child.stdin.write(JSON.stringify(obj) + '\n'); } catch { done(null); } };
-    child.once('error', () => done(null));
+    const fail = error => done(null, error);
+    // A failed launch may emit error without ever creating either pipe.
+    child.on('error', fail);
     child.once('close', () => done(null));
+    child.stdin?.on('error', fail);
+    child.stdout?.on('error', fail);
+    if (!child.stdin || !child.stdout) return;
+    rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('error', fail);
+    const send = obj => {
+      if (settled) return;
+      try { child.stdin.write(JSON.stringify(obj) + '\n', err => { if (err) fail(err); }); }
+      catch (err) { fail(err); }
+    };
     child.once('spawn', () => send({
       id: 0, method: 'initialize',
       params: { clientInfo: { name: 'codex_pulse', title: 'Codex Pulse', version: '0.5.0' } }
     }));
     rl.on('line', line => {
+      if (settled) return;
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
       if (msg?.id === 0) {
@@ -3972,7 +4044,10 @@ class CodexDataEngine extends EventEmitter {
     this.scope = 'current';
     this.passiveQuotaOnly = false;
     this.communityForecastEnabled = opts.communityForecastEnabled === true;
-    this._quotaReader = typeof opts.quotaReader === 'function' ? opts.quotaReader : readOfficialQuota;
+    this._quotaReader = typeof opts.quotaReader === 'function' ? opts.quotaReader
+      : () => queryOfficialQuota(15000, this);
+    this._quotaInFlight = null;
+    this.quotaError = null;
     this._autoFetchQuota = opts.fetchQuota !== false;
     this._started = false;
     this._watchEnabled = false;
@@ -4144,13 +4219,29 @@ class CodexDataEngine extends EventEmitter {
     this.watchers = [];
   }
 
-  async refreshQuota() {
-    const q = await this._quotaReader();
-    if (!this.stopped && q && q.windows.length) {
-      this.officialQuota = q;
-      this.emit('update', this.snapshot());
+  refreshQuota() {
+    if (this.stopped) return Promise.resolve(null);
+    if (!this._quotaInFlight) {
+      this._quotaInFlight = this._refreshQuotaOnce().finally(() => { this._quotaInFlight = null; });
     }
-    return q;
+    return this._quotaInFlight;
+  }
+
+  async _refreshQuotaOnce() {
+    let quota = null;
+    let failure = 'unavailable';
+    try {
+      const q = await this._quotaReader();
+      if (Array.isArray(q?.windows) && q.windows.length) quota = q;
+    } catch (error) {
+      // spawn can throw synchronously, before a ChildProcess exists.
+      if (quotaAccessDenied(error)) failure = 'denied';
+    }
+    if (this.stopped) return null;
+    if (quota) this.officialQuota = quota;
+    this.quotaError = quota ? null : failure;
+    this.emit('update', this.snapshot());
+    return quota;
   }
 
   async refreshTiboReset({ force = false } = {}) {
@@ -6447,6 +6538,7 @@ class CodexDataEngine extends EventEmitter {
       ...(uiContext ? { uiContext } : {}),
       career,
       quota: activeQuota,
+      quotaError: this.quotaError,
       tiboReset: this.tiboReset,
       trend: {
         days7: buildDays(7),

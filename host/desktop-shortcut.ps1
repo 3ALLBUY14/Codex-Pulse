@@ -1,4 +1,41 @@
-﻿param([switch]$ActivateCodex)
+﻿param([switch]$ActivateCodex, [switch]$ResolveQuotaCli)
+
+# Only consider signed CLI executables. Do not execute a PATH shim, a
+# WindowsApps alias, or the Electron desktop program as an app-server.
+function Get-PulseStandaloneCli {
+  $dirs = @()
+  if ($env:LOCALAPPDATA) { $dirs += (Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin') }
+  $dirs += $env:PATH -split ';'
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($entry in $dirs) {
+    $dir = $entry.Trim().Trim('"')
+    if ($dir -notmatch '^[A-Za-z]:[\\/]' -or -not $seen.Add($dir)) { continue }
+    try {
+      $dir = [IO.Path]::GetFullPath($dir)
+      if ($dir -match '\\(?:Microsoft\\WindowsApps|OpenAI\.Codex_[^\\]+\\app(?:\\resources)?)\\?$') { continue }
+      $candidates = @(Join-Path $dir 'codex.exe')
+      if ([IO.File]::Exists((Join-Path $dir 'codex.cmd'))) {
+        $vendor = Join-Path $dir 'node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc'
+        $candidates += (Join-Path $vendor 'bin\codex.exe')
+        $candidates += (Join-Path $vendor 'codex\codex.exe')
+      }
+      foreach ($exe in $candidates) {
+        if (-not [IO.File]::Exists($exe)) { continue }
+        if ([IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($exe)) 'resources\app.asar'))) { continue }
+        $sig = Get-AuthenticodeSignature -LiteralPath $exe -ErrorAction Stop
+        if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -eq 'OpenAI OpCo, LLC') {
+          return $exe
+        }
+      }
+    } catch { continue }
+  }
+}
+
+if ($ResolveQuotaCli) {
+  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+  Get-PulseStandaloneCli
+  return
+}
 
 # Windows notifications activate the packaged app. The execution alias can give
 # Electron a different profile and lock (web\chatgpt-desktop instead of web\Codex).
@@ -74,6 +111,22 @@ function Ensure-CodexIconCache([string]$StateDir) {
   return $null
 }
 
+# Shell shortcut writes can briefly fail with access denied or a sharing violation.
+# Retry only file access, never the host switch or a failed verification.
+function Invoke-PulseShortcutIO([scriptblock]$Action) {
+  $delays = @(200, 500, 1000, 1500)
+  $elapsed = [Diagnostics.Stopwatch]::StartNew()
+  for ($attempt = 0; ; $attempt++) {
+    try { return (& $Action) } catch {
+      $cause = $_.Exception.GetBaseException()
+      if ($attempt -ge $delays.Count -or $elapsed.Elapsed.TotalSeconds -ge 40 -or -not (
+          $cause -is [UnauthorizedAccessException] -or $cause -is [IO.IOException] -or
+          $cause.HResult -in (-2147024891, -2147024864, -2147024863))) { throw }
+      Start-Sleep -Milliseconds $delays[$attempt]
+    }
+  }
+}
+
 function Install-PulseDesktopShortcut {
   param(
     [Parameter(Mandatory=$true)][string]$InstallRoot,
@@ -89,18 +142,21 @@ function Install-PulseDesktopShortcut {
   $shell = New-Object -ComObject WScript.Shell -ErrorAction Stop
   $ico = Ensure-CodexIconCache -StateDir $StateDir
   $lnk = Join-Path $DesktopPath 'Codex (Pulse 插件版).lnk'
-  $sc = $shell.CreateShortcut($lnk)
-  $sc.TargetPath = $wscript
-  $sc.Arguments = "//nologo `"$launcher`" --desktop"
-  $sc.WorkingDirectory = $InstallRoot
-  $sc.WindowStyle = 1
   if (-not $ico) { $ico = Join-Path $InstallRoot 'host\CodexPulse.ico' }
-  $sc.IconLocation = "$ico,0"
-  $sc.Description = '打开官方 Codex，同时启动或唤醒本目录的 Pulse 托盘与守护进程'
-  $sc.Save()
-  $saved = $shell.CreateShortcut($lnk)
-  if ($saved.TargetPath -ne $wscript -or $saved.Arguments -ne $sc.Arguments -or $saved.WorkingDirectory -ne $InstallRoot) {
-    throw '桌面快捷方式校验失败，请检查桌面写入权限。'
+  $expectedArgs = "//nologo `"$launcher`" --desktop"
+  Invoke-PulseShortcutIO {
+    $sc = $shell.CreateShortcut($lnk)
+    $sc.TargetPath = $wscript
+    $sc.Arguments = $expectedArgs
+    $sc.WorkingDirectory = $InstallRoot
+    $sc.WindowStyle = 1
+    $sc.IconLocation = "$ico,0"
+    $sc.Description = '打开官方 Codex，同时启动或唤醒本目录的 Pulse 托盘与守护进程'
+    $sc.Save()
+    $saved = $shell.CreateShortcut($lnk)
+    if ($saved.TargetPath -ne $wscript -or $saved.Arguments -ne $expectedArgs -or $saved.WorkingDirectory -ne $InstallRoot) {
+      throw '桌面快捷方式校验失败，请检查桌面写入权限。'
+    }
   }
   return $lnk
 }

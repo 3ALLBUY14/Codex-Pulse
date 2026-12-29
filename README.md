@@ -3,8 +3,8 @@
 <p align="center">Codex 桌面插件 · 任务进度、额度提醒与引用追问</p>
 
 <p align="center">
-  <strong><a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.3/Codex-Pulse-v1.0.3-win-x64.zip">下载 Windows x64 安装包 · V1.0.3</a></strong><br>
-  <a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.3/Codex-Pulse-V1-guide.html">图文指南</a>
+  <strong><a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.4/Codex-Pulse-v1.0.4-win-x64.zip">下载 Windows x64 安装包 · V1.0.4</a></strong><br>
+  <a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.4/Codex-Pulse-V1-guide.html">图文指南</a>
   &nbsp; · &nbsp; <a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/latest">版本更新</a>
   &nbsp; · &nbsp; <a href="https://github.com/3ALLBUY14/Codex-Pulse/issues/new/choose">反馈问题</a>
 </p>
@@ -31,7 +31,7 @@
 
 #### 首次安装
 
-- 需要 Windows 10 或 11（x64）、Microsoft Store 版 Codex 和 [Node.js](https://nodejs.org/) 22 或以上。
+- 需要 Windows 10 或 11（x64）、已注册的 Codex 桌面版（Microsoft Store 或官方离线 MSIX） 和 [Node.js](https://nodejs.org/) 22 或以上。
 - 将 `Codex-Pulse-v1.0.2-win-x64.zip` 完整解压到固定文件夹。运行[安装脚本](https://raw.githubusercontent.com/3ALLBUY14/Codex-Pulse/release-media/v1.0.2/docs/showcase/install-guide.png)，等进度到 100%。以后从桌面的 **Codex (Pulse 插件版)** 启动。
 - 只想试用时，双击 `启动 Codex 美化插件.cmd`。卸载前可先[导出配置](#备份与隐私)，再双击 `卸载 Codex Pulse.cmd`。
 
@@ -44,7 +44,7 @@
 
 #### 检查更新与回退
 
-星台出现圆点时，在「概览 → 实时与体检」查看更新说明，点击[一键升级](https://raw.githubusercontent.com/3ALLBUY14/Codex-Pulse/release-media/v1.0.2/docs/showcase/update-confirm.png)。下载前可按 `Esc` 或点「稍后再说」。升级只重启 Pulse，保留 Codex 窗口和个人设置。连接失败会尝试恢复上一版。
+星台出现圆点时，在「概览 → 实时与体检」查看更新说明，点击[一键升级](https://raw.githubusercontent.com/3ALLBUY14/Codex-Pulse/release-media/v1.0.2/docs/showcase/update-confirm.png)。下载前可按 `Esc` 或点「稍后再说」。升级只重启 Pulse，保留 Codex 窗口和个人设置。连接失败会尝试恢复上一版。桌面快捷方式被临时占用时，Pulse 会自动重试。若仍无法升级，请确认快捷方式可写后重试。
 
 默认每天向 GitHub 检查一次，可在更新卡片中关闭或手动检查。请求不含对话、设置或账户信息。检查和下载沿用 Windows 系统代理，短暂超时会自动重试。网络恢复后也可点「检查更新」。
 
@@ -108,6 +108,10 @@
 #### 新对话从零开始
 
 打开项目新对话时，上下文、用量和费用归零。没有数据时，速度和缓存命中率显示「—」。项目的 Git 改动和账号周额度继续显示。切回旧对话后，恢复那次对话的[用量指标](https://raw.githubusercontent.com/3ALLBUY14/Codex-Pulse/release-media/v1.0.2/docs/showcase/usage-guide.png)。
+
+Pulse 优先使用桌面版自带的程序查询额度。首次启动被拒会自动重试一次。程序缺失或仍被拒时，会尝试使用默认安装位置或 PATH 中带 OpenAI 有效签名的独立 Codex CLI。只安装 CLI 无法显示桌面插件。
+
+如果仍无法查询，「会话记录」会随本机对话更新，「上次数据」仅供参考。检查运行权限后，点「刷新」即可重试。
 
 #### 额度何时重置
 

@@ -1357,6 +1357,7 @@
         border-color:color-mix(in srgb,var(--fg) 26%,transparent);
       }
       .pm-quota-stack{display:grid;gap:10px}
+      .pm-quota-stack .pm-empty[role="status"],.pv-quota-body .pv-empty[role="status"]{color:var(--sec);padding:3px 0;line-height:1.55;text-wrap:balance}
       .pm-qtrack{position:relative;height:5px;border-radius:99px;background:var(--elev)}
       .pm-qtrack i{display:block;height:100%;border-radius:99px}
       .pm-qtrack em{position:absolute;top:-2.5px;bottom:-2.5px;width:2px;background:var(--fg);border-radius:99px}

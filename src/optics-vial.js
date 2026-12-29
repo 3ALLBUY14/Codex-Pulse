@@ -3,6 +3,13 @@
 (() => {
   'use strict';
 
+  function quotaNotice(error, hasData, source) {
+    if (!error) return '';
+    if (error === 'denied' && hasData && source === 'session') return '系统拒绝启动额度查询。当前额度来自会话记录，点「刷新」可重试。';
+    const message = error === 'denied' ? '系统拒绝启动额度查询，请检查 Codex 运行权限后重试。' : '暂时无法读取官方额度，请稍后刷新。';
+    return message + (hasData ? '当前显示上次可用数据。' : '');
+  }
+
   const isSafeTaskId = id => typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,96}$/.test(id.trim());
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const clamp = (v, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, Number.isFinite(Number(v)) ? Number(v) : lo));
@@ -2838,8 +2845,10 @@
       const rcCount = Number(q.resetCredits?.availableCount || 0);
       if (planEl) {
         const planBase = q.plan ? String(q.plan).toUpperCase() : '本地';
-        planEl.textContent = rcCount > 0 ? `${planBase} · ${rcCount}卡` : planBase;
-        planEl.title = rcCount > 0 ? `当前账号有 ${rcCount} 张官方可用免费重置卡` : '';
+        const issue = this.telemetry?.quotaError;
+        const sessionOnly = issue === 'denied' && q.source === 'session';
+        planEl.textContent = issue ? (q.windows?.length ? (sessionOnly ? '会话记录' : '上次数据') : '暂不可用') : rcCount > 0 ? `${planBase} · ${rcCount}卡` : planBase;
+        planEl.title = quotaNotice(issue, q.windows?.length, q.source) || (rcCount > 0 ? `当前账号有 ${rcCount} 张官方可用免费重置卡` : '');
       }
 
       const box = (key, title, label, value, pct, tone = 'normal') => {
@@ -4411,8 +4420,10 @@
           };
         });
         const minRem = rows.length ? Math.min(...rows.map(r => r.rem)) : null;
-        const health = minRem == null ? '未同步' : minRem <= 15 ? '额度偏紧' : minRem <= 35 ? '注意节奏' : '余量充裕';
-        const healthTone = minRem == null ? 'idle' : minRem <= 15 ? 'crit' : minRem <= 35 ? 'warn' : 'ok';
+        const notice = quotaNotice(this.telemetry?.quotaError, rows.length, q.source);
+        const sessionOnly = this.telemetry?.quotaError === 'denied' && q.source === 'session';
+        const health = notice ? (rows.length ? (sessionOnly ? '会话记录' : '上次数据') : '暂不可用') : minRem == null ? '未同步' : minRem <= 15 ? '额度偏紧' : minRem <= 35 ? '注意节奏' : '余量充裕';
+        const healthTone = notice || minRem == null ? 'idle' : minRem <= 15 ? 'crit' : minRem <= 35 ? 'warn' : 'ok';
         const hasToday = Number(t.total || 0) > 0;
         const sumSpendHtml = hasToday
           ? `今日 <b>${fmtTok(t.total || 0, this.unit)}</b> · ${fmtCost(t.costUsd || 0, this.currency)}`
@@ -4455,6 +4466,7 @@
               <span class="pv-qstatus" data-tone="${healthTone}"><i></i>${health}</span>
               <span class="pv-qtoday">${sumSpendHtml}</span>
             </div>
+            ${notice ? `<p role="status" class="pv-empty">${esc(notice)}</p>` : ''}
             ${rcHtml}
             ${rows.length ? rows.map(({ lbl, isShort, rem, rst, col, w }) => {
               const pred = buildResetPrediction(w);
@@ -4525,11 +4537,11 @@
                   </div>
                 </div>
               </div>`;
-            }).join('') : '<p class="pv-empty">点击右上角「↻ 刷新」从本机 Codex 读取官方实时配额。</p>'}
+            }).join('') : notice ? '' : '<p class="pv-empty">点击右上角「↻ 刷新」从本机 Codex 读取官方实时配额。</p>'}
             ${extraHtml}
           </div>
           <div class="pv-foot">
-            <span>来源：${q.source === 'official' ? '官方实时接口' : q.source === 'mixed' ? '官方与会话合并' : q.source === 'session' ? '本地会话快照' : '待同步'}</span>
+            <span>来源：${notice ? (rows.length ? (sessionOnly ? '本地会话快照' : '上次可用数据') : '暂不可用') : q.source === 'official' ? '官方实时接口' : q.source === 'mixed' ? '官方与会话合并' : q.source === 'session' ? '本地会话快照' : '待同步'}</span>
             <button type="button" class="pv-link-btn" data-pv-dash="pulse"><span>查看时段与项目分布</span>${ic('arrowRight', 12)}</button>
           </div>
         `;
@@ -4807,6 +4819,7 @@
     fmtReset,
     fmtRemPrefix,
     describeWindowMeta,
+    quotaNotice,
     buildResetPrediction,
     speedBadge
   };

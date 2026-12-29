@@ -543,8 +543,9 @@ if ($SwitchFrom -or $UpgradeRunning -or $LaunchNow -or $InstallAutoStart -or $Cr
 }
 
 # Run outside either tray process. The old installation remains intact.
-function Write-PulseSwitchStatus([string]$Status) {
+function Write-PulseSwitchStatus([string]$Status, [string]$Reason) {
   $record = @{ time=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); status=$Status; previous=$SwitchFrom; current=$root }
+  if ($Reason) { $record.reason = $Reason }
   [IO.File]::WriteAllText((Join-Path $stateDir 'switch.json'), ($record | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
 }
 
@@ -558,7 +559,7 @@ function Wait-PulseAttachment([string]$Target,[int]$Seconds = 25) {
   throw '未能挂载 Codex。'
 }
 
-function Invoke-PulseVersionSwitch {
+function Invoke-PulseVersionSwitch([string]$DesktopPath = [Environment]::GetFolderPath('Desktop')) {
   $before = Join-Path $SwitchFrom 'host\pulse-tray.ps1'
   $launcher = Join-Path $SwitchFrom 'host\launch-tray.vbs'
   $st = Get-PulseDaemonStatus
@@ -567,11 +568,33 @@ function Invoke-PulseVersionSwitch {
   }
   $reg = (Get-ItemProperty -LiteralPath $runRegPath -Name $runRegName -ErrorAction SilentlyContinue).$runRegName
   if ($reg -and (Get-RegisteredPulseTrayScript $reg) -ne $before) { throw '自启动目录与当前安装不一致。' }
-  $shortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Codex (Pulse 插件版).lnk'
-  $hasShortcut = Test-Path -LiteralPath $shortcut
-  $oldLink = if ($hasShortcut) { [IO.File]::ReadAllBytes($shortcut) }
+  $shortcut = Join-Path $DesktopPath 'Codex (Pulse 插件版).lnk'
   $changedLink = $changedReg = $startedNew = $false
+  $reason = ''
   Write-PulseSwitchStatus 'pending'
+  try {
+    $hasShortcut = Test-Path -LiteralPath $shortcut -ErrorAction Stop
+    if ($hasShortcut) {
+      # Check access and back up the original bytes before stopping the working host.
+      $oldLink = Invoke-PulseShortcutIO {
+        $file = [IO.File]::Open($shortcut, 'Open', 'ReadWrite', 'Read')
+        try {
+          $copy = [IO.MemoryStream]::new()
+          try { $file.CopyTo($copy); return [Convert]::ToBase64String($copy.ToArray()) }
+          finally { $copy.Dispose() }
+        } finally { $file.Dispose() }
+      }
+    }
+  } catch {
+    Write-PulseSwitchStatus 'rollback' 'shortcut'
+    throw
+  }
+  # A retry can outlive the instance we originally checked.
+  $active = Get-PulseDaemonStatus
+  if (-not $active.attached -or $active.pid -ne $st.pid -or -not (Test-PulseTrayOwnsDaemon $before $active.pid)) {
+    Write-PulseSwitchStatus 'failed'
+    throw '升级期间后台实例已变化，已停止切换。'
+  }
   try {
     Stop-PulseHostOnly -TargetTrayScript $before
     $startedNew = $true
@@ -579,8 +602,10 @@ function Invoke-PulseVersionSwitch {
     Wait-PulseHostReady
     Wait-PulseAttachment $trayScript
     if ($hasShortcut) {
+      $reason = 'shortcut'
       $changedLink = $true
-      Install-PulseDesktopShortcut -InstallRoot $root -StateDir $stateDir | Out-Null
+      Install-PulseDesktopShortcut -InstallRoot $root -StateDir $stateDir -DesktopPath $DesktopPath | Out-Null
+      $reason = ''
     }
     if ($reg) {
       $changedReg = $true
@@ -594,7 +619,14 @@ function Invoke-PulseVersionSwitch {
       try { Set-ItemProperty -LiteralPath $runRegPath -Name $runRegName -Value $reg } catch { $restored = $false }
     }
     if ($changedLink) {
-      try { [IO.File]::WriteAllBytes($shortcut,$oldLink) } catch { $restored = $false }
+      try {
+        Invoke-PulseShortcutIO {
+          if (![IO.File]::Exists($shortcut) -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($shortcut)) -cne $oldLink) {
+            [IO.File]::WriteAllBytes($shortcut, [Convert]::FromBase64String($oldLink))
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($shortcut)) -cne $oldLink) { throw '快捷方式恢复校验失败。' }
+          }
+        }
+      } catch { $restored = $false }
     }
     try {
       if ($startedNew) {
@@ -607,7 +639,7 @@ function Invoke-PulseVersionSwitch {
       }
       Wait-PulseAttachment $before
     } catch { $restored = $false }
-    if ($restored) { Write-PulseSwitchStatus 'rollback' } else { Write-PulseSwitchStatus 'failed' }
+    if ($restored) { Write-PulseSwitchStatus 'rollback' $reason } else { Write-PulseSwitchStatus 'failed' $reason }
     throw $failure
   }
 }

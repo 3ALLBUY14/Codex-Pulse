@@ -805,7 +805,9 @@ async function main() {
         subagentRunning: (snap.subagents?.runningCount || 0) + (snap.subagents?.waitingCount || 0),
         currency: validCur,
         speed: snap.session?.speed || 0,
-        quotaLabel: q0 ? `${q0.label} 剩余 ${q0.remainingPercent}%` : '配额同步中',
+        quotaLabel: snap.quotaError
+          ? (snap.quotaError === 'denied' ? '额度查询被系统拒绝' : '额度刷新失败') + (q0 ? (snap.quotaError === 'denied' && snap.quota?.source === 'session' ? '，显示会话记录' : '，显示上次数据') : '')
+          : q0 ? `${q0.label} 剩余 ${q0.remainingPercent}%` : '配额同步中',
         quotaResetLabel,
         quotaPercent: q0 && Number.isFinite(Number(q0.remainingPercent)) ? Number(q0.remainingPercent) : null,
         quotaWindowLabel: q0 ? String(q0.label || '配额') : '配额',
