@@ -26,18 +26,21 @@
 
 **从插件版启动 Codex。** 解压后双击 `一键安装并启动.cmd`，启动后按 `Alt + P` 打开星台。
 
+> [!IMPORTANT]
+> **安装或更新时，请留意杀毒软件弹窗。** 如果创建或修改桌面快捷方式被拦截，安装可能失败，升级可能回退。请核对安装包来源和桌面上的 `Codex (Pulse 插件版).lnk` 路径，确认是本次操作后仅允许一次。若已失败，处理后再重试，无需关闭防护。
+
 <details>
 <summary>安装条件、升级与常见问题</summary>
 
 #### 首次安装
 
 - 需要 Windows 10 或 11（x64）、已注册的 Codex 桌面版（Microsoft Store 或官方离线 MSIX） 和 [Node.js](https://nodejs.org/) 22 或以上。
-- 将 `Codex-Pulse-v1.0.2-win-x64.zip` 完整解压到固定文件夹。运行[安装脚本](https://raw.githubusercontent.com/3ALLBUY14/Codex-Pulse/release-media/v1.0.2/docs/showcase/install-guide.png)，等进度到 100%。以后从桌面的 **Codex (Pulse 插件版)** 启动。
+- 将 `Codex-Pulse-v1.0.5-win-x64.zip` 完整解压到固定文件夹。运行[安装脚本](https://raw.githubusercontent.com/3ALLBUY14/Codex-Pulse/release-media/v1.0.2/docs/showcase/install-guide.png)，等进度到 100%。以后从桌面的 **Codex (Pulse 插件版)** 启动。
 - 只想试用时，双击 `启动 Codex 美化插件.cmd`。卸载前可先[导出配置](#备份与隐私)，再双击 `卸载 Codex Pulse.cmd`。
 
 #### 快捷方式与挂载
 
-- **进度停在 90%**　如果安全软件拦截，核对来源和路径后，只允许本次创建快捷方式，再运行安装脚本。无需关闭防护。
+- **进度停在 90%**　检查是否有等待处理的安全提示，以及桌面快捷方式是否被占用或设为只读。
 - **缺少桌面图标**　右键托盘中的 Pulse，选「[创建桌面快捷方式](https://raw.githubusercontent.com/3ALLBUY14/Codex-Pulse/release-media/v1.0.2/docs/showcase/help-guide.png)」。
 - **找不到星台**　保存工作，从插件版快捷方式启动。普通版已打开时，按提示「重启并挂载」。约 4 秒后仍未退出，可以取消或强制结束。强制结束可能丢失未保存的内容。
 - **官方 Codex 刚更新**　Pulse 会先自动重连。若看到「重启并恢复 Pulse」，保存草稿并等任务结束后再点击。取消后也可以用插件版快捷方式恢复。
