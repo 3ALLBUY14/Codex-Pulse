@@ -17,7 +17,7 @@ const gzipAsync = promisify(zlib.gzip);
 const UUID_RE = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const ROLLOUT_FILENAME_UUID_RE = /(?:^|[-_.])([a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12})(?:$|[-_.])/i;
 const TOKEN_FIELDS = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'];
-const SESSION_CACHE_VERSION = 7;
+const SESSION_CACHE_VERSION = 8;
 
 function defaultSessionCachePath() {
   const base = process.env.LOCALAPPDATA || process.env.XDG_CACHE_HOME || os.tmpdir();
@@ -1278,6 +1278,7 @@ class SessionFileParser {
     this.contextWindow = 258400;
     this.contextBreakdown = null;
     this.compactions = 0;
+    this.pendingCompactUsage = null;
     this.cacheHitRate = 0;
     this.hasCacheSample = false;
     this.lastSpeed = 0;
@@ -1714,6 +1715,7 @@ class SessionFileParser {
           return;
         }
         this.clearTerminalExecState();
+        this.pendingCompactUsage = null;
         this.turnSeq += 1;
         this.pendingLegacySteps = this.pendingLegacySteps.filter(it => Boolean(it && it.responseId));
         for (const it of this.pendingLegacySteps) {
@@ -1837,6 +1839,19 @@ class SessionFileParser {
         if (info && typeof info === 'object') {
           if (Number.isSafeInteger(info.model_context_window) && info.model_context_window > 0) {
             this.contextWindow = info.model_context_window;
+          }
+          // After compaction Codex reports only the retained total. It is a
+          // context snapshot, never a billable request or a cache breakdown.
+          const retained = info.last_token_usage;
+          if (retained && Number.isSafeInteger(retained.total_tokens) && retained.total_tokens > 0 &&
+              TOKEN_FIELDS.every(field => retained[field] === 0)) {
+            if (this.activeTurn && this.activeTurnKey && evTs > 0 && evTs >= this.turnStartAt &&
+                retained.total_tokens <= this.contextWindow && !this._isStaleInTurnEvent(p, evTs) &&
+                (!p.thread_id || p.thread_id === this.threadId)) {
+              this.pendingCompactUsage = { at: evTs, used: retained.total_tokens };
+              this._applyCompactUsage();
+            }
+            return;
           }
           const last = parseUsage(info.last_token_usage);
           const total = parseUsage(info.total_token_usage);
@@ -2063,6 +2078,33 @@ class SessionFileParser {
       this._pruneCompactMarkers();
     }
     pushUniqueSortedTs(isExplicitItem ? entry.itemTs : entry.nativeTs, ts, MAX_COMPACT_TS_PER_TURN);
+    if (key === this.activeTurnKey) this._applyCompactUsage();
+  }
+
+  _applyCompactUsage() {
+    // A large native compacted row may be skipped by the bounded reader.
+    // The small ContextCompaction receipt can arrive just after token_count.
+    const pending = this.pendingCompactUsage;
+    if (!pending || !this.activeTurn) return;
+    const markers = this.compactMarkers.get(this.activeTurnKey);
+    if (!markers || ![...markers.itemTs, ...markers.nativeTs].some(t =>
+      t >= this.turnStartAt && Math.abs(t - pending.at) <= 10000)) return;
+    this.pendingCompactUsage = null;
+    const { used, at } = pending;
+    const prev = this.contextBreakdown;
+    if (prev?.retainedAt && at <= prev.retainedAt) return;
+    const last = this.turnHistory.at(-1);
+    const lastAt = Date.parse(last?.timestamp);
+    if (lastAt > at) return;
+    const sameRequest = lastAt >= this.turnStartAt && at - lastAt <= 10000;
+    if (!prev?.retainedAt && !(sameRequest && last.compacted)) this.compactions++;
+    if (sameRequest) {
+      last.compacted = true;
+      last.contextAfter = used;
+    }
+    this.contextUsed = used;
+    this.contextBreakdown = { retained: used, retainedAt: at, remaining: this.contextWindow - used,
+      uncached: 0, cached: 0, output: 0, reasoning: 0 };
   }
 
   _mergeCompactMarkerKey(fromKey, toKey) {
@@ -2510,6 +2552,7 @@ class SessionFileParser {
   }
 
   applyLatestTurnMetrics(usage, speed, firstTokenMs, durationMs, cacheRate, model, timestamp, opts = null) {
+    this.pendingCompactUsage = null;
     const cap = this.contextWindow || 258400;
     const compacted = this.contextUsed > 40000 && usage.total_tokens < this.contextUsed * 0.62;
     if (compacted) this.compactions += 1;
@@ -2723,6 +2766,7 @@ class SessionFileParser {
       turns: [...this.turns.entries()],
       compactMarkers: [...this.compactMarkers.entries()],
       pendingCompactedTs: this.pendingCompactedTs,
+      pendingCompactUsage: this.pendingCompactUsage,
       lastExecEventAt: this.lastExecEventAt,
       lastTurnEventAt: this.lastTurnEventAt,
       lastExecOrder: this.lastExecOrder,
@@ -2995,6 +3039,10 @@ class SessionFileParser {
       this.turns = hydratedTurns;
       this.compactMarkers = hydratedCompactMarkers;
       this.pendingCompactedTs = hydratedPendingCompactedTs;
+      const pending = rec.pendingCompactUsage;
+      this.pendingCompactUsage = this.activeTurn && Number.isSafeInteger(pending?.at) && pending.at >= this.turnStartAt &&
+        Number.isSafeInteger(pending.used) && pending.used > 0 && pending.used <= this.contextWindow
+        ? { at: pending.at, used: pending.used } : null;
       this.lastExecEventAt = Number(rec.lastExecEventAt || 0);
       this.lastTurnEventAt = Number(rec.lastTurnEventAt || 0);
       this.lastExecOrder = Number.isInteger(rec.lastExecOrder) && rec.lastExecOrder >= 0 ? rec.lastExecOrder : 0;
@@ -3811,8 +3859,8 @@ function computeContextHealth(active, ctxPct, ctxWin) {
   const deltas = [];
   let peakJump = null;
   for (let i = 1; i < seg.length; i++) {
-    const prev = Number(seg[i - 1]?.tokens || 0);
-    const cur = Number(seg[i]?.tokens || 0);
+    const prev = Number(seg[i - 1]?.contextAfter ?? seg[i - 1]?.tokens ?? 0);
+    const cur = Number(seg[i]?.contextAfter ?? seg[i]?.tokens ?? 0);
     const d = cur - prev;
     if (d > 0) {
       deltas.push(d);

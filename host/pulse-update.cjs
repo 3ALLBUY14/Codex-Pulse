@@ -168,9 +168,12 @@ function createUpdates(dir, notify, adapters = {}) {
     }
     switchedAt = 0;
     busy = false;
-    message = r.status === 'rollback' && r.reason === 'shortcut'
-      ? '已保留原版。请确认桌面快捷方式可写后重试'
-      : ({ok:'更新完成', rollback:'升级失败，已恢复上一版', failed:'升级未完成，请检查原安装目录'})[r.status] || '';
+    if (r.reason === 'shortcut' && (r.status === 'rollback' || r.status === 'failed')) {
+      const result = r.status === 'rollback' ? '已保留原版。' : '升级未完成，请检查原安装目录。';
+      message = result + '请确认桌面快捷方式可写，并检查杀毒软件的拦截记录后重试。';
+    } else {
+      message = ({ok:'更新完成', rollback:'升级失败，已恢复上一版', failed:'升级未完成，请检查原安装目录'})[r.status] || '';
+    }
     notify();
   }
   function snapshot() {

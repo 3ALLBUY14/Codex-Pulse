@@ -704,8 +704,14 @@ if ($InstallAutoStart) {
 
 if ($CreateDesktopShortcut) {
   Show-InstallProgress 90 '正在创建桌面快捷方式...'
+  Write-Output '请留意杀毒软件提示。若创建快捷方式被拦截，安装可能失败。'
   . (Join-Path $root 'host\desktop-shortcut.ps1')
-  $lnk = Install-PulseDesktopShortcut -InstallRoot $root -StateDir $stateDir
+  try {
+    $lnk = Install-PulseDesktopShortcut -InstallRoot $root -StateDir $stateDir
+  } catch {
+    Write-Warning '未能创建桌面快捷方式。请检查桌面写入权限和杀毒软件的拦截记录。核对来源和路径后再重试。'
+    throw
+  }
   Write-Output "已创建 Codex 与插件的桌面快捷方式: $lnk"
 }
 

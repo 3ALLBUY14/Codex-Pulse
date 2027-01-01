@@ -4321,7 +4321,8 @@
         const pal = getCtxPalette(this.isLight);
         const ctxTier = getCtxTier(ctxPct);
         const urgent = ctxTier === 'boil' || ctxTier === 'max';
-        const slices = [
+        const retained = b.retained > 0 && b.retained === used;
+        const slices = retained ? [['retained', '压缩后保留', used, pal[0]]] : [
           ['uncached', '未缓存输入', b.uncached || 0, pal[0]],
           ['cached', '缓存复用', b.cached || 0, pal[1]],
           ['output', '常规输出', b.output || 0, pal[2]],
@@ -4397,7 +4398,7 @@
         const syncAc = (this.chromaSync !== false && this.useThemeChroma && this.themeAccent) ? this.themeAccent : null;
         this.vial.setState({
           fill: Math.max(0.05, ctxPct / 100),
-          ratios: slices.map(([, , v]) => v / sum),
+          ratios: retained ? [1, 0, 0, 0] : slices.map(([, , v]) => v / sum),
           critical: urgent || s.contextStatus === 'critical',
           tier: ctxTier,
           isLight: this.isLight,

@@ -85,7 +85,8 @@
       this._manualCompactFlash = new Map();
       this._manualCompactSuppressedTurn = new Map();
       this._recentAutoCompactSubmit = new Map();
-      this._manualCompactTimeoutMs = 60000;
+      this._manualCompactSlowMs = 60000;
+      this._manualCompactTimeoutMs = 5 * 60000;
       this._onManualCompactPageHide = () => this._releaseAllManualCompactJobs();
       window.addEventListener('pagehide', this._onManualCompactPageHide);
       this._sideChatTimer = 0;
@@ -4900,7 +4901,9 @@
     getManualCompactUiState(threadId = '') {
       const tid = threadId ? this._keyToNormTid(threadId) : this._normThreadId(this.captureManualCompactIdentity().threadId);
       if (!tid) return { threadId: '', status: 'idle', label: '立即压缩', busy: false };
-      if (this._manualCompactAcquiring.has(tid) || this._manualCompactJobs.has(tid)) return { threadId: tid, status: 'running', label: '压缩中…', busy: true };
+      const job = this._manualCompactJobs.get(tid);
+      if (job?.slow) return { threadId: tid, status: 'waiting', label: '仍在压缩中…', busy: true };
+      if (this._manualCompactAcquiring.has(tid) || job) return { threadId: tid, status: 'running', label: '压缩中…', busy: true };
       const f = this._manualCompactFlash.get(tid);
       return f && f.until > Date.now() ? { threadId: tid, status: f.status, label: f.label, busy: false } : { threadId: tid, status: 'idle', label: '立即压缩', busy: false };
     }
@@ -4911,7 +4914,7 @@
       this.onManualCompactStateChange?.(st);
       if (this.ctxMenuEl && !this.ctxMenuEl.hidden && !this._ctxSnap?.isSide) {
         const lbl = this.ctxMenuEl.querySelector('button[data-cma="compact"] .pcm-rl > span');
-        if (lbl) lbl.textContent = st.busy ? '压缩中…' : '立即压缩';
+        if (lbl) lbl.textContent = st.busy ? st.label : '立即压缩';
       }
     }
 
@@ -4934,6 +4937,7 @@
       if (!job || job.settled) return false;
       job.settled = true;
       clearTimeout(job.timer);
+      clearTimeout(job.slowTimer);
       this._manualCompactJobs.delete(tid);
       this._manualCompactAcquiring.delete(tid);
       if (outcome !== 'destroy') {
@@ -4951,7 +4955,7 @@
         completed: ['completed', '压缩完成', 2200, 'compress', 'ok', '压缩完成'],
         failed: ['failed', '压缩失败 · 重试', 2600, 'alert', 'warn', '压缩失败，请重试'],
         stopped: ['stopped', '已中断 · 重试', 2600, 'alert', 'warn', '压缩已中断，可重试'],
-        timeout: ['timeout', '状态未知 · 重试', 2600, 'alert', 'warn', '暂未收到压缩完成回执，请确认状态后重试'],
+        timeout: ['timeout', '状态待确认', 3000, 'alert', 'warn', '暂时无法确认压缩结果，请先查看对话状态'],
         'invoke-error': ['failed', '触发失败 · 重试', 2400, 'alert', 'warn', '触发压缩失败，请重试']
       }[outcome];
       if (meta) {
@@ -5124,9 +5128,28 @@
             releaseLock,
             settled: false
           };
-          job.timer = setTimeout(() => {
-            if (!this.destroyed && this._manualCompactJobs.get(tidNorm) === job && !job.settled) this._settleManualCompact(tidNorm, 'timeout');
-          }, this._manualCompactTimeoutMs);
+          const pending = () => !this.destroyed && this._manualCompactJobs.get(tidNorm) === job && !job.settled;
+          // A slow request still owns the cross-window lock. Only abandon it
+          // after a prolonged loss of telemetry, never on a running turn.
+          job.slowTimer = setTimeout(() => {
+            if (!pending()) return;
+            job.slow = true;
+            this._emitManualCompactState();
+            this._notifyIfViewing(tidNorm, { icon: 'compress', tone: 'info', text: '仍在压缩中，请稍候，无需重复操作' });
+          }, this._manualCompactSlowMs);
+          const checkReceipt = () => {
+            if (!pending()) return;
+            const tel = this.getTelemetry?.();
+            this.reconcileManualCompactTelemetry(tel, this.resolveSessionKey('', tel));
+            if (!pending()) return;
+            const src = this._resolveCompactTelemetry(tel, tidNorm);
+            if (src?.compactSignal?.startedAt >= job.requestedAt && this._isTelemetryThreadBusy(tel, tidNorm, src).busy) {
+              job.timer = setTimeout(checkReceipt, this._manualCompactSlowMs);
+              return;
+            }
+            this._settleManualCompact(tidNorm, 'timeout');
+          };
+          job.timer = setTimeout(checkReceipt, this._manualCompactTimeoutMs);
           this._manualCompactJobs.set(tidNorm, job);
           this._manualCompactAcquiring.delete(tidNorm);
           this._emitManualCompactState();

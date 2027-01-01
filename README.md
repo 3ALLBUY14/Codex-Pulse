@@ -3,8 +3,8 @@
 <p align="center">Codex 桌面插件 · 任务进度、额度提醒与引用追问</p>
 
 <p align="center">
-  <strong><a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.5/Codex-Pulse-v1.0.5-win-x64.zip">下载 Windows x64 安装包 · V1.0.5</a></strong><br>
-  <a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.5/Codex-Pulse-V1-guide.html">图文指南</a>
+  <strong><a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.6/Codex-Pulse-v1.0.6-win-x64.zip">下载 Windows x64 安装包 · V1.0.6</a></strong><br>
+  <a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/download/v1.0.6/Codex-Pulse-V1-guide.html">图文指南</a>
   &nbsp; · &nbsp; <a href="https://github.com/3ALLBUY14/Codex-Pulse/releases/latest">版本更新</a>
   &nbsp; · &nbsp; <a href="https://github.com/3ALLBUY14/Codex-Pulse/issues/new/choose">反馈问题</a>
 </p>
@@ -35,7 +35,7 @@
 #### 首次安装
 
 - 需要 Windows 10 或 11（x64）、已注册的 Codex 桌面版（Microsoft Store 或官方离线 MSIX） 和 [Node.js](https://nodejs.org/) 22 或以上。
-- 将 `Codex-Pulse-v1.0.5-win-x64.zip` 完整解压到固定文件夹。运行[安装脚本](https://raw.githubusercontent.com/3ALLBUY14/Codex-Pulse/release-media/v1.0.2/docs/showcase/install-guide.png)，等进度到 100%。以后从桌面的 **Codex (Pulse 插件版)** 启动。
+- 将 `Codex-Pulse-v1.0.6-win-x64.zip` 完整解压到固定文件夹。运行[安装脚本](https://raw.githubusercontent.com/3ALLBUY14/Codex-Pulse/release-media/v1.0.2/docs/showcase/install-guide.png)，等进度到 100%。以后从桌面的 **Codex (Pulse 插件版)** 启动。
 - 只想试用时，双击 `启动 Codex 美化插件.cmd`。卸载前可先[导出配置](#备份与隐私)，再双击 `卸载 Codex Pulse.cmd`。
 
 #### 快捷方式与挂载

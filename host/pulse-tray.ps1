@@ -1799,8 +1799,8 @@ if ($ConfirmUpdate) {
   $script:pulseDisplayVersion = $ConfirmUpdate
   $params = @{
     Title='更新 Codex Pulse'; Lead='下载并安装新版本？'; Tone='upgrade'
-    Detail="更新时只重启 Pulse，Codex 窗口会保持打开。`n你的对话、草稿和个性化设置都会保留。"
-    Note='如果新版无法连接，将尝试自动恢复上一版。'
+    Detail="只重启 Pulse，保留 Codex 窗口、草稿和个人设置。`n如果新版无法连接，将尝试恢复上一版。"
+    Note='杀毒软件若拦截桌面快捷方式，更新可能失败。'
     PrimaryText='下载并安装'; SecondaryText='稍后再说'
   }
   if ($PreviewShot) {
@@ -2121,7 +2121,7 @@ $ui.Shortcut.Add_Click({
     $lnk = Install-PulseDesktopShortcut -InstallRoot $root -StateDir $stateDir
     $tray.ShowBalloonTip(4000, "Codex Pulse $($script:pulseDisplayVersion)", "已创建桌面快捷方式，双击可同时启动 Codex 与插件。", [System.Windows.Forms.ToolTipIcon]::Info)
   } catch {
-    $tray.ShowBalloonTip(4000, "Codex Pulse $($script:pulseDisplayVersion)", '未能创建快捷方式，请检查桌面写入权限和插件文件。', [System.Windows.Forms.ToolTipIcon]::Warning)
+    $tray.ShowBalloonTip(4000, "Codex Pulse $($script:pulseDisplayVersion)", '未能创建桌面快捷方式。请检查桌面写入权限和杀毒软件的拦截记录。', [System.Windows.Forms.ToolTipIcon]::Warning)
   }
 })
 $ui.Auto.Add_Click({ Set-AutoStart $ui.Auto.Checked })
